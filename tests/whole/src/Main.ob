@@ -1,0 +1,131 @@
+MODULE Main;
+(* Whole BYTES values, with an allocating heap. *)
+IMPORT Compress, Compress.Gzip, Compress.Zlib, Compress.Deflate, S := Compress.Status, Text, Time;
+
+VAR block: ARRAY 40000 OF BYTE;
+
+PROCEDURE Hex(text: STRING): BYTES;
+VAR i: INTEGER; one: ARRAY 1 OF BYTE; result: BYTES;
+
+  PROCEDURE Digit(c: INTEGER): INTEGER;
+  VAR n: INTEGER;
+  BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+  RETURN n
+  END Digit;
+
+BEGIN
+  FOR i := 0 TO LEN(text) DIV 2 - 1 DO
+    one[0] := 16 * Digit(ORD(text[2 * i])) + Digit(ORD(text[2 * i + 1])); result := result + BYTES(one)
+  END
+RETURN result
+END Hex;
+
+(* Made by zlib from "hello hello hello hello". *)
+PROCEDURE Known;
+VAR hello, data, none: BYTES;
+BEGIN
+  hello := Text.Encode("hello hello hello hello");
+  ASSERT((Gzip.Decompress(Hex("1f8b08000000000002ffcb48cdc9c957c8402701e3513d8d17000000"), 23, data) = Compress.Ok) & (data = hello)); data := none;
+  ASSERT((Zlib.Decompress(Hex("789ccb48cdc9c957c8402701680308b1"), 23, data) = Compress.Ok) & (data = hello)); data := none;
+  ASSERT((Deflate.Decompress(Hex("cb48cdc9c957c8402701"), 23, data) = Compress.Ok) & (data = hello))
+END Known;
+
+PROCEDURE Trip(data: BYTES);
+VAR g, z, d, back, both: BYTES;
+BEGIN
+  g := Gzip.Compress(data); z := Zlib.Compress(data); d := Deflate.Compress(data);
+  ASSERT((LEN(g) = LEN(d) + 18) & (LEN(z) = LEN(d) + 6));
+  ASSERT((Gzip.Decompress(g, LEN(data), back) = Compress.Ok) & (back = data));
+  ASSERT((Zlib.Decompress(z, LEN(data), back) = Compress.Ok) & (back = data));
+  ASSERT((Deflate.Decompress(d, LEN(data), back) = Compress.Ok) & (back = data));
+  (* Members are joined only on request, under one limit. *)
+  both := g + g; back := Hex("77");
+  ASSERT((Gzip.Decompress(both, 1000000, back) = Compress.TrailingData) & (back = Hex("77")));
+  IF LEN(data) > 0 THEN
+    ASSERT((Gzip.DecompressAll(both, 2 * LEN(data) - 1, back) = Compress.TooLarge) & (back = Hex("77")))
+  END;
+  ASSERT((Gzip.DecompressAll(both, 2 * LEN(data), back) = Compress.Ok) & (back = data + data));
+  ASSERT((Zlib.Decompress(z + Hex("00"), 1000000, back) = Compress.TrailingData) & (back = data + data));
+  ASSERT((Deflate.Decompress(d + Hex("00"), 1000000, back) = Compress.TrailingData) & (back = data + data));
+  (* The result may replace the argument. *)
+  g := Gzip.Compress(data); ASSERT((Gzip.Decompress(g, LEN(data), g) = Compress.Ok) & (g = data))
+END Trip;
+
+PROCEDURE Sizes;
+VAR i: INTEGER; none, half: BYTES;
+BEGIN
+  Trip(none); Trip(Text.Encode("a"));
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := (i * i DIV 7) MOD 251 END;
+  half := BYTES(block); Trip(half); Trip(half + half + half);
+  (* An empty result needs no allowance. *)
+  half := Gzip.Compress(none); ASSERT((Gzip.Decompress(half, 0, none) = Compress.Ok) & (LEN(none) = 0))
+END Sizes;
+
+PROCEDURE Failures;
+VAR good, kept, data, part: BYTES; i, status: INTEGER; one: ARRAY 1 OF BYTE; bytes: ARRAY 28 OF BYTE;
+BEGIN
+  data := Text.Encode("kept"); kept := data;
+  good := Hex("1f8b08000000000002ffcb48cdc9c957c8402701e3513d8d17000000");
+  ASSERT((Gzip.Decompress(good, -1, data) = Compress.InvalidRange) & (data = kept));
+  ASSERT((Gzip.Decompress(good, 22, data) = Compress.TooLarge) & (data = kept));
+  ASSERT((Zlib.Decompress(good, 23, data) = Compress.Corrupt) & (data = kept));
+  ASSERT((Gzip.Decompress(part, 23, data) = Compress.Truncated) & (Gzip.DecompressAll(part, 23, data) = Compress.Truncated));
+  FOR i := 0 TO LEN(good) - 1 DO
+    ASSERT((Gzip.Decompress(part, 23, data) = Compress.Truncated) & (data = kept));
+    one[0] := good[i]; part := part + BYTES(one)
+  END;
+  ASSERT((part = good) & (Gzip.Decompress(part, 23, data) = Compress.Ok)); data := kept;
+  (* A wrong checksum, after all the data has been decoded. *)
+  bytes := good; i := LEN(good) - 5; bytes[i] := (bytes[i] + 1) MOD 256;
+  status := Gzip.Decompress(BYTES(bytes), 23, data); ASSERT((status = Compress.Corrupt) & (data = kept));
+  bytes := good; bytes[2] := 7;
+  status := Gzip.Decompress(BYTES(bytes), 23, data); ASSERT((status = Compress.Unsupported) & (data = kept))
+END Failures;
+
+PROCEDURE Sentences;
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := Compress.Ok TO S.Done DO
+    FOR j := -1 TO i - 1 DO ASSERT(Compress.Describe(i) # Compress.Describe(j)) END
+  END;
+  ASSERT(Compress.Describe(S.Done + 1) = Compress.Describe(-1))
+END Sentences;
+
+PROCEDURE Times(data: BYTES; count: INTEGER): BYTES;
+VAR all: BYTES;
+BEGIN WHILE count > 0 DO IF ODD(count) THEN all := all + data END; data := data + data; count := count DIV 2 END
+RETURN all
+END Times;
+
+(* The time in milliseconds since the start. *)
+PROCEDURE Passed(clock: Time.Clock; start: Time.Instant): INTEGER;
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, d))
+RETURN Time.InMilliseconds(d)
+END Passed;
+
+(* The time to read a stream grows with the stream and its data, not with a square: 240 seconds are far more than all of it needs, also on
+   a busy computer. A small file of a large size meets the limit before that size takes memory or time: 100 refusals take less time than
+   20 times unpacking all of it, on any computer. *)
+PROCEDURE Growth;
+CONST Most = 240000;
+VAR clock: Time.Clock; start: Time.Instant; one: ARRAY 1 OF BYTE; none, zeros, packed, back: BYTES; k, whole: INTEGER;
+BEGIN
+  Time.System(clock); Time.Now(clock, start);
+  FOR k := 0 TO 2 DO
+    zeros := Times(BYTES(one), 2000000 * LSL(1, k)); packed := Gzip.Compress(zeros); ASSERT(LEN(packed) * 150 < LEN(zeros));
+    ASSERT((Gzip.Decompress(packed, LEN(zeros), back) = Compress.Ok) & (LEN(back) = LEN(zeros)) & (Passed(clock, start) < Most));
+    packed := Times(Gzip.Compress(none), 12500 * LSL(1, k));
+    ASSERT((Gzip.DecompressAll(packed, 0, back) = Compress.Ok) & (LEN(back) = 0) & (Passed(clock, start) < Most))
+  END;
+  (* A stream that would come to 8 MB. *)
+  packed := Gzip.Compress(zeros);
+  Time.Now(clock, start); ASSERT(Gzip.Decompress(packed, LEN(zeros), back) = Compress.Ok); whole := Passed(clock, start) + 5;
+  Time.Now(clock, start);
+  FOR k := 1 TO 100 DO ASSERT((Gzip.Decompress(packed, 1000, back) = Compress.TooLarge) & (Passed(clock, start) < 20 * whole)) END
+END Growth;
+
+PROCEDURE main(): INTEGER;
+BEGIN Known; Sizes; Failures; Sentences; Growth
+RETURN 0 END main;
+END Main.

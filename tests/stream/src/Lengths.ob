@@ -1,0 +1,55 @@
+MODULE Lengths;
+(* The lengths of the codes that the encoder makes: always a full code within the limit, and as short in all as a plain count says. *)
+IMPORT H := Compress.Huffman;
+
+VAR code: H.Code; seed: INTEGER;
+
+PROCEDURE Draw(n: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 80000000H
+RETURN seed DIV 1024 MOD n
+END Draw;
+
+(* The bits of the best code without a limit: what all joinings weigh, each time of the two lightest that are left. *)
+PROCEDURE Least(n: INTEGER): INTEGER;
+VAR w: ARRAY H.Symbols OF INTEGER; left, i, a, b, bits: INTEGER;
+BEGIN
+  left := 0; bits := 0; FOR i := 0 TO n - 1 DO IF code.count[i] > 0 THEN w[left] := code.count[i]; INC(left) END END;
+  WHILE left > 1 DO
+    a := 0; FOR i := 1 TO left - 1 DO IF w[i] < w[a] THEN a := i END END;
+    DEC(left); b := w[a]; w[a] := w[left];
+    a := 0; FOR i := 1 TO left - 1 DO IF w[i] < w[a] THEN a := i END END;
+    INC(w[a], b); INC(bits, w[a])
+  END
+RETURN bits
+END Least;
+
+PROCEDURE Check(n, longest: INTEGER; best: BOOLEAN);
+VAR i, k, full, bits: INTEGER;
+BEGIN
+  H.Build(code, n, longest); full := 0; bits := 0;
+  FOR i := 0 TO n - 1 DO
+    ASSERT((code.length[i] > 0) = (code.count[i] > 0)); ASSERT(code.length[i] <= longest);
+    IF code.length[i] > 0 THEN INC(full, LSL(1, longest - code.length[i])) END;
+    INC(bits, code.count[i] * code.length[i]);
+    FOR k := 0 TO n - 1 DO ASSERT((code.count[i] <= code.count[k]) OR (code.length[i] <= code.length[k]) OR (code.count[k] = 0)) END
+  END;
+  ASSERT(full = LSL(1, longest)); ASSERT(bits >= Least(n)); ASSERT(~best OR (bits = Least(n)))
+END Check;
+
+PROCEDURE Test*;
+VAR i, n, round: INTEGER;
+BEGIN
+  seed := 5;
+  FOR round := 1 TO 200 DO
+    n := 2 + Draw(29); FOR i := 0 TO n - 1 DO code.count[i] := Draw(4) * Draw(40) END; Check(n, 15, TRUE);
+    n := 2 + Draw(17); FOR i := 0 TO n - 1 DO code.count[i] := Draw(300) END; Check(n, 7, FALSE)
+  END;
+  (* None, one, and all alike. *)
+  FOR i := 0 TO 285 DO code.count[i] := 0 END; Check(286, 15, TRUE);
+  FOR i := 0 TO 285 DO code.count[i] := 0 END; code.count[285] := 9; Check(286, 15, TRUE);
+  FOR i := 0 TO 285 DO code.count[i] := 7 + Draw(1) END; Check(286, 15, TRUE);
+  (* Each symbol as frequent as the two before it together: without the limit the codes would have 22 and 18 bits. *)
+  code.count[0] := 1; code.count[1] := 1; FOR i := 2 TO 22 DO code.count[i] := code.count[i - 1] + code.count[i - 2] END; Check(23, 15, FALSE);
+  Check(16, 15, TRUE); Check(19, 7, FALSE)
+END Test;
+END Lengths.

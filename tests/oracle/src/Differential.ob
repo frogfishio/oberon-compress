@@ -1,0 +1,66 @@
+MODULE Differential;
+(* Compare the library with the second decoder in both directions. What the library compresses must be what Inflate reads, and not be too
+   long. Seeded streams in every legal form must be read as they were made. For damaged ones the status must be that of Inflate. *)
+IMPORT P := Packed, I := Inflate, S := Streams, Compress, Compress.Gzip, Compress.Zlib, Compress.Deflate, Bytes, M := Bytes.Managed,
+  Out := IO.Console, Text;
+
+VAR packed, data, read: P.Buffer; tally: ARRAY 5, 8 OF INTEGER;
+
+PROCEDURE Freeze(b: P.Buffer; VAR value: BYTES);
+BEGIN ASSERT(M.Freeze(b.at, b.n, value) = M.Ok)
+END Freeze;
+
+PROCEDURE Same(value: BYTES; b: P.Buffer): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF LEN(value) = b.n THEN WHILE (i < b.n) & (value[i] = b.at[i]) DO INC(i) END END
+RETURN (LEN(value) = b.n) & (i = b.n)
+END Same;
+
+PROCEDURE Decompress(format, limit: INTEGER; VAR value: BYTES): INTEGER;
+VAR src: BYTES; status: INTEGER;
+BEGIN
+  Freeze(packed, src);
+  CASE format OF
+    I.Deflate: status := Deflate.Decompress(src, limit, value)
+  | I.Zlib: status := Zlib.Decompress(src, limit, value)
+  | I.Gzip: status := Gzip.Decompress(src, limit, value)
+  | I.Members: status := Gzip.DecompressAll(src, limit, value)
+  END
+RETURN status
+END Decompress;
+
+PROCEDURE Written(format: INTEGER);
+VAR src, dst: BYTES; i: INTEGER; part: Bytes.Range;
+BEGIN
+  S.Data(data); Freeze(data, src);
+  CASE format OF I.Deflate: dst := Deflate.Compress(src) | I.Zlib: dst := Zlib.Compress(src) | I.Gzip: dst := Gzip.Compress(src) END;
+  ASSERT(LEN(dst) <= data.n + 6 * (data.n DIV 32768 + 1) + 18);
+  P.Clear(packed); part.start := 0; part.count := LEN(dst); ASSERT(M.CopyFrom(dst, part, packed.at, 0)); packed.n := LEN(dst);
+  ASSERT(I.Decode(packed, format, data.n, read) = I.Ok); ASSERT(read.n = data.n); FOR i := 0 TO data.n - 1 DO ASSERT(read.at[i] = data.at[i]) END
+END Written;
+
+PROCEDURE Read(format: INTEGER);
+VAR value, none: BYTES; status, want, limit: INTEGER;
+BEGIN
+  S.Stream(packed, data, format); ASSERT(I.Decode(packed, format, data.n, read) = I.Ok);      (* the two parts of the oracle agree *)
+  ASSERT(Decompress(format, data.n, value) = Compress.Ok); ASSERT(Same(value, data)); INC(tally[format, Compress.Ok]);
+  S.Damage(packed); CASE S.Pick(3) OF 0: limit := data.n | 1: limit := 300000 | 2: limit := data.n DIV 2 END;
+  want := I.Decode(packed, format, limit, read); value := none; status := Decompress(format, limit, value);
+  IF status # want THEN
+    ASSERT(Out.PrintLine("format " + Text.FromInt(format) + ": status " + Text.FromInt(status) + ", expected " + Text.FromInt(want)) = 0)
+  END;
+  ASSERT(status = want); IF want = I.Ok THEN ASSERT(Same(value, read)) ELSE ASSERT(LEN(value) = 0) END; INC(tally[format, status])
+END Read;
+
+PROCEDURE Compare*(seed, rounds: INTEGER);
+VAR i, format, status: INTEGER; line: STRING;
+BEGIN
+  S.Seed(seed); FOR i := 0 TO rounds - 1 DO Written(1 + i MOD 3); Read(1 + i MOD 4) END;
+  line := "seed " + Text.FromInt(seed);
+  FOR format := 1 TO 4 DO
+    line := line + "; format " + Text.FromInt(format);
+    FOR status := 0 TO 7 DO IF tally[format, status] > 0 THEN line := line + ", status " + Text.FromInt(status) + ": " + Text.FromInt(tally[format, status]) END END
+  END;
+  ASSERT(Out.PrintLine(line) = 0)
+END Compare;
+END Differential.

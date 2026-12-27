@@ -1,0 +1,44 @@
+(*! Do you want to read or make a .gz file? Use Compress.Gzip. For data that is too large for memory use Compress.Decoder and
+    Compress.Encoder. *)
+(** The statuses that Compress.Gzip, Compress.Zlib and Compress.Deflate return, and a sentence for each. The work is done there. *)
+MODULE Compress;
+IMPORT S := Compress.Status;
+
+CONST
+  (** Done: `data` holds the complete result, and its checksum and length agree. Raw DEFLATE has neither to compare. *)
+  Ok* = S.Ok;
+  (** The limit is negative. *)
+  InvalidRange* = S.InvalidRange;
+  (** The result would be larger than your limit, or a gzip file has a name or comment of more than 65535 bytes. *)
+  TooLarge* = S.TooLarge;
+  (** The compressed data ends too early. *)
+  Truncated* = S.Truncated;
+  (** The data is damaged, or it has another format. *)
+  Corrupt* = S.Corrupt;
+  (** Another method of compression, a preset zlib dictionary, or reserved gzip flags. *)
+  Unsupported* = S.Unsupported;
+  (** A complete stream is followed by more bytes. A gzip file may do that on purpose: see Gzip.DecompressAll. *)
+  TrailingData* = S.TrailingData;
+
+(** What a status means, in words, to show to a person. It knows every status of this library, also those of the streams. In another
+    library the same number means something else. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "ok"
+  | InvalidRange: text := "an argument is outside its allowed range"
+  | TooLarge: text := "the data is larger than the limit allows"
+  | Truncated: text := "the compressed data ends too early"
+  | Corrupt: text := "the compressed data is damaged or has another format"
+  | Unsupported: text := "the compressed data uses a feature that is not supported"
+  | TrailingData: text := "more bytes follow the end of the compressed data"
+  | S.InvalidState: text := "the stream is not open for this call"
+  | S.NeedInput: text := "the stream needs more input"
+  | S.NeedOutput: text := "the stream needs more room for output"
+  | S.Done: text := "the stream is complete"
+  ELSE text := "unknown status"
+  END
+RETURN text
+END Describe;
+END Compress.

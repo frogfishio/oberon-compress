@@ -1,0 +1,169 @@
+(** Internal: the tables of the decoder, and the fast way through a block with them. Programs use Decoder. *)
+MODULE Compress.Tables;
+IMPORT Math, K := Compress.Codes;
+
+CONST
+  MaxBits* = 15; Literals* = 288;   (* LIMITS.md#fixed-by-the-standard *)
+  (* Codes of up to Quick bits are found in one step, for distances up to Near bits, for code lengths all of them. *)
+  Quick* = 9; Near* = 8; Few* = 7;   (* LIMITS.md#steps-of-the-decoder *)
+  Places = 512;   (* LIMITS.md#steps-of-the-decoder *)
+  (* What a code stands for is one number, its meaning. The lowest four bits are the length of the code. Below Special the rest is a
+     literal or a code length. From Base on it is a length or distance, with the number of extra bits to add to it in between. *)
+  Special* = 4096; End* = 4096; Wrong* = 8192; Long* = 12288; Base* = 65536;   (* LIMITS.md#steps-of-the-decoder *)
+  (* Run begins a symbol only with this many bits, the most that a match takes, and with this many bytes to get them from. *)
+  Enough = 48; Ahead = 6;   (* LIMITS.md#steps-of-the-decoder *)
+
+TYPE
+  (* A canonical code. quick has the meaning for the next `first` bits of the stream, the next one lowest, or Long. For longer codes
+     there are the meanings in code order, and how many codes have each length. full: no code is left over. *)
+  Table* = RECORD
+    longest, first: INTEGER; full*: BOOLEAN; mask*: SET; count: ARRAY MaxBits + 1 OF INTEGER;
+    sorted: ARRAY Literals OF UINT32; quick*: ARRAY Places OF UINT32
+  END;
+
+PROCEDURE Meaning(symbol: INTEGER; far: BOOLEAN): INTEGER;
+VAR m: INTEGER;
+BEGIN
+  IF far THEN
+    IF symbol > K.LastDistance THEN m := Wrong ELSE m := Base * K.DistanceBase(symbol) + 16 * K.DistanceBits(symbol) END
+  ELSIF symbol < K.EndOfBlock THEN m := 16 * symbol
+  ELSIF symbol = K.EndOfBlock THEN m := End
+  ELSIF symbol > K.LastLength THEN m := Wrong
+  ELSE m := Base * K.LengthBase(symbol) + 16 * K.LengthBits(symbol)
+  END
+RETURN m
+END Meaning;
+
+(* Put the meaning of each short code at every place that begins with it. The bits of a code come highest first, so in `place` the
+   code is written backwards, and adding one begins at its highest bit. *)
+PROCEDURE FillQuick(VAR t: Table; unused: INTEGER);
+VAR short, n, k, i, at, place, size, step, m: INTEGER;
+BEGIN
+  short := Math.Min(t.longest, t.first); size := LSL(1, short); t.mask := BITS(size - 1);
+  IF t.longest > short THEN FOR i := 0 TO size - 1 DO t.quick[i] := Long END END;
+  place := 0; at := 0; step := 1;
+  FOR n := 1 TO short DO
+    step := 2 * step;
+    FOR k := 1 TO t.count[n] DO
+      m := t.sorted[at]; INC(at); i := place;
+      WHILE i < size DO t.quick[i] := m; INC(i, step) END;
+      i := n - 1; WHILE (i >= 0) & (i IN BITS(place)) DO DEC(place, LSL(1, i)); DEC(i) END;
+      IF i >= 0 THEN INC(place, LSL(1, i)) END
+    END
+  END;
+  IF unused # 0 THEN t.quick[place] := Wrong + 1 END   (* no code begins like this, which one bit is enough to see *)
+END FillQuick;
+
+(* Build the canonical code for lengths[start .. start + n), with codes of up to `first` bits in quick. Like zlib, accept an
+   incomplete set only when it has no code longer than one bit. *)
+PROCEDURE Build*(VAR t: Table; lengths: ARRAY OF BYTE; start, n, first: INTEGER; far: BOOLEAN): BOOLEAN;
+VAR i, k, used, unused: INTEGER; next: ARRAY MaxBits + 1 OF INTEGER; symbols: ARRAY Literals OF INT32; usable: BOOLEAN;
+BEGIN
+  t.longest := 0; t.first := first; used := 0; i := 0;
+  FOR k := 0 TO MaxBits DO t.count[k] := 0 END;
+  WHILE i < n DO
+    WHILE (i + 8 <= n) & (lengths[start + i] + lengths[start + i + 1] + lengths[start + i + 2] + lengths[start + i + 3]
+                          + lengths[start + i + 4] + lengths[start + i + 5] + lengths[start + i + 6] + lengths[start + i + 7] = 0) DO
+      INC(i, 8)   (* most symbols have no code *)
+    END;
+    IF i < n THEN
+      k := lengths[start + i]; IF k # 0 THEN INC(t.count[k]); symbols[used] := i; INC(used) END; INC(i)
+    END
+  END;
+  unused := 1; next[0] := 0; next[1] := 0;             (* unused codes of length i: negative if there are too many codes *)
+  FOR i := 1 TO MaxBits DO
+    unused := 2 * unused - t.count[i];
+    IF t.count[i] > 0 THEN t.longest := i END;
+    IF i < MaxBits THEN next[i + 1] := next[i] + t.count[i] END;
+    IF unused < 0 THEN unused := -65536 END   (* stays negative through the remaining doublings *)
+  END;
+  t.full := unused = 0; usable := t.full OR ((unused > 0) & (t.longest <= 1));
+  IF usable THEN
+    FOR i := 0 TO used - 1 DO
+      k := lengths[start + symbols[i]]; t.sorted[next[k]] := Meaning(symbols[i], far) + k; INC(next[k])
+    END;
+    FillQuick(t, unused)
+  END
+RETURN usable
+END Build;
+
+(* The meaning of the longer code at the start of `bits`. It is Long if it has more than `held` bits. *)
+PROCEDURE Search*(t: Table; bits, held: INTEGER): INTEGER;
+VAR code, before, depth, m: INTEGER;
+BEGIN
+  code := 0; before := 0; depth := 0; m := Long;
+  WHILE (m = Long) & (depth < held) & (depth < t.longest) DO
+    code := 2 * code + bits MOD 2; bits := bits DIV 2; INC(depth);
+    IF code < t.count[depth] THEN m := t.sorted[before + code] END;
+    DEC(code, t.count[depth]); INC(before, t.count[depth])
+  END
+RETURN m
+END Search;
+
+(* Copy a match to dst[at]. What was written before dst[begin] is in history, where it ends before `end`. Byte by byte, since a match
+   may overlap itself. *)
+PROCEDURE CopyMatch(VAR dst: ARRAY OF BYTE; history: ARRAY OF BYTE; begin, end, at, length, distance: INTEGER);
+VAR from, stop, i: INTEGER;
+BEGIN
+  from := at - distance; stop := at + length;
+  IF from < begin THEN
+    i := (end + from - begin) MOD K.Window;
+    WHILE (from < begin) & (at < stop) DO dst[at] := history[i]; i := (i + 1) MOD K.Window; INC(at); INC(from) END
+  END;
+  WHILE at + 4 <= stop DO   (* four at once, since a round of the loop costs as much as a byte *)
+    dst[at] := dst[from]; dst[at + 1] := dst[from + 1]; dst[at + 2] := dst[from + 2]; dst[at + 3] := dst[from + 3];
+    INC(at, 4); INC(from, 4)
+  END;
+  WHILE at < stop DO dst[at] := dst[from]; INC(at); INC(from) END
+END CopyMatch;
+
+(* Decode whole symbols from src[input .. inputEnd) to dst[room .. roomEnd) while there is input and room for any of them. The rest is left
+   to the states: ends of blocks, errors, and the last symbols before an end of `src` or `dst`. The bits that were read but not used stay
+   in `bits`. This stream wrote dst[begin ..), and before that what is in history, which ends before `end`. A match at dst[q] may go back
+   before + q bytes. *)
+PROCEDURE Run*(main, far: Table; history, src: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE;
+               end, begin, before, inputEnd, roomEnd: INTEGER; VAR input, room, bits, held: INTEGER);
+VAR p, q, b, h, m, n, k, rest, more, length, distance: INTEGER; go: BOOLEAN;
+BEGIN
+  p := input; q := room; b := bits; h := held; go := TRUE;
+  WHILE go & (p + Ahead <= inputEnd) & (q + K.MaxMatch <= roomEnd) DO
+    IF h < Enough THEN
+      IF h < 32 THEN   (* LIMITS.md#steps-of-the-decoder *)
+        b := b + LSL(src[p] + src[p + 1] * 100H + src[p + 2] * 10000H + src[p + 3] * 1000000H, h); INC(p, 4); INC(h, 32)
+      END;
+      IF h < Enough THEN b := b + LSL(src[p] + src[p + 1] * 100H, h); INC(p, 2); INC(h, 16) END
+    END;
+    m := main.quick[ORD(BITS(b) * main.mask)]; IF m = Long THEN m := Search(main, b, h) END;
+    n := m MOD 16;
+    IF m < Special THEN dst[q] := m DIV 16; INC(q); b := ASR(b, n); DEC(h, n)
+    ELSIF m < Base THEN go := FALSE
+    ELSE
+      rest := ASR(b, n); k := m DIV 16 MOD 16; INC(n, k); more := ASR(rest, k);
+      length := m DIV Base + (rest - LSL(more, k));
+      m := far.quick[ORD(BITS(more) * far.mask)]; IF m = Long THEN m := Search(far, more, MaxBits) END;
+      k := m MOD 16; INC(n, k); rest := ASR(more, k); k := m DIV 16 MOD 16; INC(n, k); more := ASR(rest, k);
+      distance := m DIV Base + (rest - LSL(more, k));
+      IF (m < Base) OR (distance > before + q) THEN go := FALSE
+      ELSE CopyMatch(dst, history, begin, end, q, length, distance); INC(q, length); b := more; DEC(h, n)
+      END
+    END
+  END;
+  input := p; room := q; bits := b; held := h
+END Run;
+
+(* Copy n bytes of src into dst. *)
+PROCEDURE Move(src: ARRAY OF BYTE; from: INTEGER; VAR dst: ARRAY OF BYTE; at, n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO n - 1 DO dst[at + i] := src[from + i] END
+END Move;
+
+(* Add dst[from .. from + n) to the history, which ends before `at`. *)
+PROCEDURE Keep*(VAR history: ARRAY OF BYTE; VAR at: INTEGER; dst: ARRAY OF BYTE; from, n: INTEGER);
+VAR most: INTEGER;
+BEGIN
+  IF n > K.Window THEN INC(from, n - K.Window); n := K.Window END;
+  most := K.Window - at; IF most > n THEN most := n END;
+  Move(dst, from, history, at, most); Move(dst, from + most, history, 0, n - most);
+  at := (at + n) MOD K.Window
+END Keep;
+END Compress.Tables.

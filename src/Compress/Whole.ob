@@ -1,0 +1,72 @@
+(** Internal: runs the streams over whole values for Gzip, Zlib and Deflate. Programs use those. *)
+MODULE Compress.Whole;
+IMPORT S := Compress.Status, Bytes, M := Bytes.Managed, D := Compress.Decoder, E := Compress.Encoder;
+
+CONST Pieces = 16384; Larger = 65536;   (* what is handed to a stream at once: LIMITS.md#blocks-for-working *)
+
+(* Copy the next part of src into chunk and describe it in input. Only a whole value can be copied at once; a part goes byte by byte. *)
+PROCEDURE Load(src: BYTES; VAR rest: Bytes.Range; VAR chunk: ARRAY OF BYTE; VAR input: Bytes.Range);
+VAR n: INTEGER;
+BEGIN
+  n := rest.count;
+  IF n > LEN(chunk) THEN n := LEN(chunk) END;
+  ASSERT(Bytes.Take(rest, n, input) = Bytes.Ready);
+  IF n = LEN(src) THEN chunk := src ELSE ASSERT(M.CopyFrom(src, input, chunk, 0)) END;
+  input.start := 0
+END Load;
+
+(* Hand over the only reference, so that appending can extend the value in place. *)
+PROCEDURE Surrender(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result
+END Surrender;
+
+(* Append chunk[0 .. room.start) to value and make the whole chunk free again. *)
+PROCEDURE Collect(chunk: ARRAY OF BYTE; VAR room: Bytes.Range; VAR value: BYTES);
+VAR tail: BYTES;
+BEGIN
+  IF room.start > 0 THEN
+    ASSERT(M.Freeze(chunk, room.start, tail) = M.Ok); value := Surrender(value) + tail
+  END;
+  room.start := 0; room.count := LEN(chunk)
+END Collect;
+
+PROCEDURE Unpack*(format: INTEGER; packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+VAR d: D.Decoder; in, out: ARRAY Larger OF BYTE; rest, input, room: Bytes.Range;
+    result: BYTES; status: INTEGER;
+BEGIN
+  status := D.Open(d, format, limit);
+  IF status = S.Ok THEN
+    rest.count := LEN(packed); room.count := Larger;
+    REPEAT
+      IF input.count = 0 THEN Load(packed, rest, in, input) END;
+      status := D.Step(d, in, input, out, room);
+      IF status = S.NeedOutput THEN Collect(out, room, result) END
+    UNTIL (status # S.NeedOutput) & ((status # S.NeedInput) OR (rest.count = 0));
+    IF status = S.NeedInput THEN status := D.Finish(d) END;
+    IF status = S.Done THEN
+      IF input.count + rest.count > 0 THEN status := S.TrailingData ELSE status := S.Ok END
+    END;
+    IF status = S.Ok THEN Collect(out, room, result); data := result END
+  END
+RETURN status
+END Unpack;
+
+PROCEDURE Pack*(format: INTEGER; data: BYTES): BYTES;
+VAR e: E.Encoder; in, out: ARRAY Pieces OF BYTE; rest, input, room: Bytes.Range;
+    result: BYTES; status: INTEGER;
+BEGIN
+  ASSERT(E.Open(e, format) = S.Ok);
+  rest.count := LEN(data); room.count := Pieces;
+  REPEAT
+    IF input.count = 0 THEN Load(data, rest, in, input) END;
+    status := E.Step(e, in, input, out, room);
+    IF status = S.NeedOutput THEN Collect(out, room, result) END
+  UNTIL (status = S.NeedInput) & (rest.count = 0);
+  REPEAT
+    status := E.Finish(e, out, room); Collect(out, room, result)
+  UNTIL status = S.Done
+RETURN result
+END Pack;
+END Compress.Whole.

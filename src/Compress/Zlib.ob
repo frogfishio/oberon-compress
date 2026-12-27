@@ -1,0 +1,20 @@
+(** zlib (RFC 1950), the form of DEFLATE inside PNG and many protocols, for whole values of type BYTES. An Adler-32 finds accidental
+    damage. *)
+MODULE Compress.Zlib;
+IMPORT W := Compress.Whole, D := Compress.Decoder;
+
+(** Unpack `packed`, which has to be exactly one zlib stream. The result may have at most `limit` bytes; otherwise it is TooLarge. A
+    few kilobytes can unpack to gigabytes, so choose the most that you are willing to hold.
+
+    The result is a status of Compress. `data` is set only after Ok, when everything was read and the checksum agrees. *)
+PROCEDURE Decompress*(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+RETURN W.Unpack(D.Zlib, packed, limit, data)
+END Decompress;
+
+(** Pack `data` as one zlib stream. No input is refused, so there is no status. Within one version equal
+    input gives equal output. If memory runs out, the program stops, as everywhere in Oberon. The result is about as large as that of
+    zlib at its usual level. Data that cannot be compressed grows only by a few bytes for each 32 KiB. *)
+PROCEDURE Compress*(data: BYTES): BYTES;
+RETURN W.Pack(D.Zlib, data)
+END Compress;
+END Compress.Zlib.

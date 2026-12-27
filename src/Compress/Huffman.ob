@@ -1,0 +1,102 @@
+(** Internal: the shortest prefix codes for the counts of a block, and the code of RFC 1951 that belongs to their lengths. Programs use
+    Encoder. *)
+MODULE Compress.Huffman;
+
+CONST Symbols* = 288; MaxBits* = 15;   (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  (** The code of some symbols: how often each one occurs, how many bits it has, 0 for none, and the bits, with the first one lowest. *)
+  Code* = RECORD
+    count*: ARRAY Symbols OF INTEGER; bits*: ARRAY Symbols OF INT32; length*: ARRAY Symbols OF BYTE
+  END;
+
+(* Sort key[0 .. n) upwards, by insertion at falling distances. *)
+PROCEDURE Sort(VAR key: ARRAY OF INTEGER; n: INTEGER);
+VAR gap, i, j, x: INTEGER;
+BEGIN
+  gap := 1; WHILE gap < n DO gap := 3 * gap + 1 END;
+  WHILE gap > 1 DO
+    gap := gap DIV 3;
+    FOR i := gap TO n - 1 DO
+      x := key[i]; j := i;
+      WHILE (j >= gap) & (key[j - gap] > x) DO key[j] := key[j - gap]; DEC(j, gap) END;
+      key[j] := x
+    END
+  END
+END Sort;
+
+(* Join the two lightest trees again and again. weight[0 .. n) holds the leaves, lightest first. The trees that come from joining get
+   heavier and heavier, so they form a second row after the leaves that needs no sorting. Then many[d] is how many leaves have the
+   depth d, where all that are deeper than `longest` count as `longest`. *)
+PROCEDURE Depths(VAR weight: ARRAY OF INTEGER; n, longest: INTEGER; VAR many: ARRAY OF INTEGER);
+VAR parent, depth: ARRAY 2 * Symbols OF INTEGER; leaf, tree, next, i: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+
+  PROCEDURE Lightest(): INTEGER;
+  VAR x: INTEGER;
+  BEGIN
+    IF (leaf < n) & ((tree = next) OR (weight[leaf] <= weight[tree])) THEN x := leaf; INC(leaf) ELSE x := tree; INC(tree) END;
+    parent[x] := next
+  RETURN weight[x]
+  END Lightest;
+
+BEGIN
+  leaf := 0; tree := n; next := n;
+  WHILE next < 2 * n - 1 DO i := Lightest(); weight[next] := i + Lightest(); INC(next) END;   (* LIMITS.md#fixed-by-the-standard *)
+  depth[next - 1] := 0;
+  FOR i := next - 2 TO 0 BY -1 DO
+    depth[i] := depth[parent[i]] + 1;
+    IF i < n THEN IF depth[i] > longest THEN INC(many[longest]) ELSE INC(many[depth[i]]) END END
+  END
+END Depths;
+
+(* Where codes were cut to `longest`, there are more than fit. Take one of that length away and hang it beside a shorter one, which gets
+   one bit longer, until the code is exactly full. *)
+PROCEDURE Fit(VAR many: ARRAY OF INTEGER; longest: INTEGER);
+VAR used, i: INTEGER;
+BEGIN
+  used := 0; FOR i := 1 TO longest DO INC(used, many[i] * LSL(1, longest - i)) END;
+  WHILE used > LSL(1, longest) DO
+    i := longest - 1; WHILE many[i] = 0 DO DEC(i) END;
+    DEC(many[longest]); DEC(many[i]); INC(many[i + 1], 2); DEC(used)
+  END
+END Fit;
+
+(** Give the first n symbols the canonical code that belongs to their lengths. *)
+PROCEDURE Number*(VAR c: Code; n: INTEGER);
+VAR many, next: ARRAY MaxBits + 1 OF INTEGER; i, k, x, turned: INTEGER;
+BEGIN
+  FOR i := 0 TO MaxBits DO many[i] := 0 END;
+  FOR i := 0 TO n - 1 DO INC(many[c.length[i]]) END;
+  many[0] := 0; next[0] := 0;
+  FOR i := 1 TO MaxBits DO next[i] := 2 * (next[i - 1] + many[i - 1]) END;
+  FOR i := 0 TO n - 1 DO
+    IF c.length[i] > 0 THEN
+      x := next[c.length[i]]; INC(next[c.length[i]]); turned := 0;
+      FOR k := 1 TO c.length[i] DO turned := 2 * turned + x MOD 2; x := x DIV 2 END;
+      c.bits[i] := turned
+    END
+  END
+END Number;
+
+(** Find the shortest code of at most `longest` bits for the counts of the first n symbols. Some decoders refuse a code with fewer than
+    two symbols, so there are always two. *)
+PROCEDURE Build*(VAR c: Code; n, longest: INTEGER);
+VAR key: ARRAY 2 * Symbols OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+    symbol: ARRAY Symbols OF INT32; many: ARRAY MaxBits + 1 OF INTEGER; used, i, k: INTEGER;
+BEGIN
+  used := 0;
+  FOR i := 0 TO n - 1 DO c.length[i] := 0; IF c.count[i] > 0 THEN key[used] := c.count[i] * Symbols + i; INC(used) END END;
+  i := 0;
+  WHILE used < 2 DO   (* LIMITS.md#fixed-by-the-standard *)
+    IF c.count[i] = 0 THEN c.count[i] := 1; key[used] := Symbols + i; INC(used) END;
+    INC(i)
+  END;
+  Sort(key, used);
+  FOR i := 0 TO used - 1 DO symbol[i] := key[i] MOD Symbols; key[i] := key[i] DIV Symbols END;
+  FOR i := 0 TO MaxBits DO many[i] := 0 END;
+  Depths(key, used, longest, many); Fit(many, longest);
+  i := 0;   (* the rarest symbols get the longest codes *)
+  FOR k := longest TO 1 BY -1 DO WHILE many[k] > 0 DO c.length[symbol[i]] := k; INC(i); DEC(many[k]) END END;
+  Number(c, n)
+END Build;
+END Compress.Huffman.

@@ -1,0 +1,385 @@
+MODULE Making;
+(* Write tests/stream/src/Fixtures.ob to standard output.
+   The streams are built bit by bit here, except those that zlib itself made: the valid ones 2 to 29 are
+   copied from the present file, and the short DEFLATE data inside the gzip and zlib streams is given in
+   Raw. All levels and strategies of zlib are among them, and its flushes. Inflate must give the expected
+   contents of every valid stream, and refuse every other one with the expected status. *)
+IMPORT P := Packed, I := Inflate, Text, Out := IO.Console, F := IO.Files, IO, Bytes;
+
+CONST FirstOfZlib = 2; LastOfZlib = 29;
+
+VAR
+  b, data, output: P.Buffer; made, wanted: ARRAY 100000 OF BYTE;
+  literals, distances, lengths: P.Code;
+  count: INTEGER;                              (* streams of this kind so far *)
+  stored: BYTES;                               (* the present file *)
+
+(* The contents of the streams, as tests/stream makes them: only a, noise, letters, or letters that come again after 3000. *)
+PROCEDURE Draw(VAR x: INTEGER): INTEGER;
+BEGIN x := (x * 1103515245 + 12345) MOD 80000000H
+RETURN x DIV 65536 MOD 256
+END Draw;
+
+PROCEDURE Make(kind, n: INTEGER; VAR data: ARRAY OF BYTE);
+VAR i, x, a, b: INTEGER;
+BEGIN
+  x := 1;
+  FOR i := 0 TO n - 1 DO
+    IF kind = 1 THEN data[i] := 97
+    ELSIF kind = 2 THEN data[i] := Draw(x)
+    ELSIF (kind = 4) & (i >= 3000) THEN data[i] := data[i - 3000]
+    ELSE a := Draw(x) MOD 16; b := Draw(x) MOD 16; IF b < a THEN a := b END; data[i] := 97 + a
+    END
+  END
+END Make;
+
+PROCEDURE Say(s: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO P.PutBytes(output, ORD(s[i]), 1) END
+END Say;
+
+PROCEDURE Hex(text: STRING);
+VAR i, digit, value: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := 0 TO LEN(text) - 1 DO
+    digit := ORD(text[i]) - 48; IF digit > 9 THEN DEC(digit, 39) END; value := 16 * value + digit;
+    IF ODD(i) THEN P.PutBytes(b, value, 1); value := 0 END
+  END
+END Hex;
+
+(* ---- the ends of a stream ---- *)
+
+PROCEDURE Name(format: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE format OF I.Deflate: s := "Deflate" | I.Zlib: s := "Zlib" | I.Gzip: s := "Gzip" | I.Members: s := "GzipMembers" END
+RETURN "D." + s
+END Name;
+
+PROCEDURE Stream(format: INTEGER; what: STRING);
+CONST Digits = "0123456789abcdef";
+VAR i: INTEGER;
+BEGIN
+  IF count = 0 THEN Say("    ") ELSE Say("  | ") END;
+  Say(Text.FromInt(count) + ": format := " + Name(format) + "; " + what + ";\n      Hex(\"\"\"");
+  FOR i := 0 TO b.n - 1 DO IF i MOD 50 = 0 THEN Say("\n        ") END; Say(STR(Digits[b.at[i] DIV 16]) + STR(Digits[b.at[i] MOD 16])) END;
+  Say("\n        \"\"\"::bytes, packed, n)\n"); INC(count); P.Clear(b)
+END Stream;
+
+(* What was built is valid, and holds size bytes of Samples.Make(kind). *)
+PROCEDURE Accept(format, kind, size: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(I.Decode(b, format, size, data) = I.Ok); ASSERT(data.n = size); Make(kind, size, wanted);
+  FOR i := 0 TO size - 1 DO ASSERT(data.at[i] = wanted[i]) END;
+  Stream(format, "kind := " + Text.FromInt(kind) + "; size := " + Text.FromInt(size))
+END Accept;
+
+PROCEDURE Refuse(format, status: INTEGER);
+BEGIN
+  ASSERT(I.Decode(b, format, 100000, data) = status);
+  IF status = I.Corrupt THEN Stream(format, "status := D.Corrupt") ELSE Stream(format, "status := D.Unsupported") END
+END Refuse;
+
+(* ---- parts of a stream ---- *)
+
+(* DEFLATE data that zlib made from so many letters a, or from Samples.Make(3, 40). *)
+PROCEDURE Raw(size: INTEGER);
+BEGIN
+  CASE size OF
+    0: Hex("0300") | 4: Hex("4b4c4c4c0400") | 5: Hex("4b4c040200") | 20: Hex("4b4cc40400") | 30: Hex("4b4cc40700")
+  | 40: Hex("05c1b10100200803b05f5ba0808afe3f99089b3e070053592d233c3258a6db4f564bae9e0f")
+  END
+END Raw;
+
+(* A gzip member. The fields that the flags name are given in hexadecimal. *)
+PROCEDURE Member(kind, size, flags: INTEGER; extra, name, comment: STRING; spoil: INTEGER);
+VAR i, start: INTEGER;
+BEGIN
+  start := b.n; Hex("1f8b08"); P.PutBytes(b, flags, 1); Hex("0102030400ff");
+  IF 2 IN BITS(flags) THEN P.PutBytes(b, LEN(extra) DIV 2, 2); Hex(extra) END;
+  IF 3 IN BITS(flags) THEN Hex(name); Hex("00") END; IF 4 IN BITS(flags) THEN Hex(comment); Hex("00") END;
+  IF 1 IN BITS(flags) THEN P.PutBytes(b, ORD(BITS(P.CRC(b, start, b.n) MOD 65536) / BITS(spoil)), 2) END;
+  Raw(size); Make(kind, size, made); P.Clear(data); FOR i := 0 TO size - 1 DO P.PutBytes(data, made[i], 1) END;
+  P.PutBytes(b, P.CRC(data, 0, size), 4); P.PutBytes(b, size, 4)
+END Member;
+
+(* One final block with the fixed code begins. *)
+PROCEDURE StartFixed;
+BEGIN P.Put(b, 1, 1); P.Put(b, 1, 2); P.Fixed(literals, distances)
+END StartFixed;
+
+PROCEDURE Literal(symbol: INTEGER);
+BEGIN P.PutSymbol(b, literals, symbol)
+END Literal;
+
+PROCEDURE Distance(symbol: INTEGER);
+BEGIN P.PutSymbol(b, distances, symbol)
+END Distance;
+
+(* No symbol has a code, out of so many literals and distances. *)
+PROCEDURE Tables(manyLiterals, manyDistances: INTEGER);
+VAR none: P.Code; i: INTEGER;
+BEGIN
+  literals := none; distances := none; lengths := none; literals.count := manyLiterals; distances.count := manyDistances; lengths.count := 19;
+  FOR i := 0 TO 15 DO lengths.length[i] := 4 END           (* 0 to 15 have codes of four bits *)
+END Tables;
+
+PROCEDURE NoLengths;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO 18 DO lengths.length[i] := 0 END
+END NoLengths;
+
+(* A dynamic block begins, the last one unless more follow: the counts and the code for lengths. *)
+PROCEDURE Begin(final: INTEGER);
+CONST Order = "\u{10}\u{11}\u{12}\0\u{8}\u{7}\u{9}\u{6}\u{a}\u{5}\u{b}\u{4}\u{c}\u{3}\u{d}\u{2}\u{e}\u{1}\u{f}";
+VAR i: INTEGER;
+BEGIN
+  P.Put(b, final, 1); P.Put(b, 2, 2); P.Put(b, literals.count - 257, 5); P.Put(b, distances.count - 1, 5); P.Put(b, 15, 4);
+  FOR i := 0 TO 18 DO P.Put(b, lengths.length[ORD(Order[i])], 3) END; P.Assign(lengths); P.Assign(literals); P.Assign(distances)
+END Begin;
+
+PROCEDURE StartDynamic;
+BEGIN Begin(1)
+END StartDynamic;
+
+(* A length, or a repeat with its extra bits. *)
+PROCEDURE Length(symbol, value, count: INTEGER);
+BEGIN P.PutSymbol(b, lengths, symbol); P.Put(b, value, count)
+END Length;
+
+(* All lengths, one by one. *)
+PROCEDURE AllLengths;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO literals.count - 1 DO Length(literals.length[i], 0, 0) END;
+  FOR i := 0 TO distances.count - 1 DO Length(distances.length[i], 0, 0) END
+END AllLengths;
+
+PROCEDURE Dynamic;
+BEGIN StartDynamic; AllLengths
+END Dynamic;
+
+(* Codes for the letter a and the end of a block. *)
+PROCEDURE One(manyLiterals, manyDistances: INTEGER);
+BEGIN Tables(manyLiterals, manyDistances); literals.length[97] := 1; literals.length[256] := 1
+END One;
+
+(* The same, and the length 3. *)
+PROCEDURE Run(manyDistances: INTEGER);
+BEGIN Tables(258, manyDistances); literals.length[97] := 2; literals.length[256] := 2; literals.length[257] := 1
+END Run;
+
+(* Codes of 1 to 15 bits, two of them with 15: the letter a, the end, and the first two distances have the longest. *)
+PROCEDURE Deep;
+VAR i: INTEGER;
+BEGIN
+  Tables(286, 16); FOR i := 1 TO 12 DO literals.length[i] := i END; literals.length[285] := 13; literals.length[257] := 14;
+  literals.length[97] := 15; literals.length[256] := 15;
+  distances.length[0] := 15; FOR i := 1 TO 15 DO distances.length[i] := 16 - i END
+END Deep;
+
+(* Letters and matches of the letter a, enough of them to get at the symbols in every way. The result is their size. *)
+PROCEDURE Letters(many: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 1 TO many DO Literal(97); Literal(97); Literal(257); Distance(i MOD 2); Literal(285); Distance(0) END; Literal(256)
+RETURN 263 * many
+END Letters;
+
+(* ---- the streams ---- *)
+
+(* The place after the next `text` in the present file. *)
+PROCEDURE After(text: STRING; at: INTEGER): INTEGER;
+VAR what: BYTES; i, n: INTEGER;
+BEGIN
+  what := Text.Encode(text); n := LEN(what); i := 0;
+  WHILE i < n DO IF stored[at + i] = what[i] THEN INC(i) ELSE INC(at); i := 0 END END
+RETURN at + n
+END After;
+
+PROCEDURE NumberAt(at: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; WHILE stored[at] # ORD(";") DO n := 10 * n + stored[at] - 48; INC(at) END
+RETURN n
+END NumberAt;
+
+PROCEDURE FromZlib;
+VAR i, at, format, kind, size, digit, value: INTEGER; odd: BOOLEAN;
+BEGIN
+  at := 0;
+  FOR i := FirstOfZlib TO LastOfZlib DO
+    at := After("| " + Text.FromInt(i) + ": format := D.", at);
+    IF stored[at] = ORD("D") THEN format := I.Deflate ELSIF stored[at] = ORD("Z") THEN format := I.Zlib ELSE format := I.Gzip END;
+    at := After("kind := ", at); kind := NumberAt(at); at := After("size := ", at); size := NumberAt(at);
+    at := After("Hex(\"\"\"", at); odd := FALSE; value := 0;
+    WHILE stored[at] # ORD("\"") DO
+      IF stored[at] > 32 THEN
+        digit := stored[at] - 48; IF digit > 9 THEN DEC(digit, 39) END; value := 16 * value + digit;
+        IF odd THEN P.PutBytes(b, value, 1); value := 0 END; odd := ~odd
+      END;
+      INC(at)
+    END;
+    Accept(format, kind, size)
+  END
+END FromZlib;
+
+PROCEDURE Valid;
+VAR i, size: INTEGER;
+BEGIN
+  (* RFC 1951: an empty stored block, and an empty block with the fixed code. *)
+  Hex("010000ffff"); Accept(I.Deflate, 1, 0); Hex("0300"); Accept(I.Deflate, 1, 0); FromZlib;
+  (* All gzip header fields, and members in a row, one of them empty. *)
+  Member(3, 40, 31, "0102030005", "66696c652e747874", "6120636f6d6d656e74", 0); Accept(I.Gzip, 3, 40);
+  Member(3, 40, 4, "", "", "", 0); Accept(I.Gzip, 3, 40); Member(3, 40, 8, "", "", "", 0); Accept(I.Gzip, 3, 40);
+  Member(1, 20, 0, "", "", "", 0); Member(1, 0, 8, "", "78", "", 0); Member(1, 30, 2, "", "", "", 0); Accept(I.Members, 1, 50);
+  Member(1, 5, 0, "", "", "", 0); Accept(I.Members, 1, 5);
+  (* Sets with a single code of one bit, and an empty distance set: incomplete but allowed. *)
+  Tables(257, 1); literals.length[256] := 1; Dynamic; Literal(256); Accept(I.Deflate, 1, 0);
+  One(257, 1); Dynamic; Literal(97); Literal(97); Literal(256); Accept(I.Deflate, 1, 2);
+  Run(1); distances.length[0] := 1; Dynamic; Literal(97); Literal(257); Distance(0); Literal(256); Accept(I.Deflate, 1, 4);
+  (* Runs of zero lengths, and a repeat that crosses from the literal set into the distance set. *)
+  One(257, 2); NoLengths; lengths.length[0] := 2; lengths.length[1] := 2; lengths.length[17] := 2; lengths.length[18] := 2; StartDynamic;
+  Length(18, 86, 7); Length(1, 0, 0); Length(18, 127, 7); Length(17, 7, 3); Length(17, 7, 3); Length(1, 0, 0); Length(1, 0, 0); Length(1, 0, 0);
+  Literal(97); Literal(256); Accept(I.Deflate, 1, 1);
+  Tables(258, 4); literals.length[97] := 1; literals.length[256] := 2; literals.length[257] := 2; distances.length[0] := 2; distances.length[1] := 2;
+  distances.length[2] := 2; distances.length[3] := 2; NoLengths; lengths.length[1] := 2; lengths.length[2] := 2; lengths.length[16] := 2;
+  lengths.length[18] := 2; StartDynamic; Length(18, 86, 7); Length(1, 0, 0); Length(18, 127, 7); Length(18, 9, 7); Length(2, 0, 0); Length(16, 2, 2);
+  Literal(97); Literal(97); Literal(257); Distance(1); Literal(256); Accept(I.Deflate, 1, 5);
+  (* The longest codes; and blocks in turn that leave tables of long and of short codes behind, the last one with a lone distance. *)
+  Deep; Dynamic; size := Letters(60); Accept(I.Deflate, 1, size);
+  size := 0;
+  FOR i := 1 TO 3 DO
+    Deep; Begin(0); AllLengths; INC(size, Letters(20)); P.Put(b, 0, 1); P.Put(b, 1, 2); P.Fixed(literals, distances); INC(size, Letters(20));
+    Tables(286, 2); literals.length[97] := 2; literals.length[256] := 2; literals.length[257] := 2; literals.length[285] := 2;
+    distances.length[0] := 1; distances.length[1] := 1; Begin(0); AllLengths; INC(size, Letters(20))
+  END;
+  Run(1); distances.length[0] := 1; Dynamic; Literal(97); Literal(257); Distance(0); Literal(256); Accept(I.Deflate, 1, size + 4)
+END Valid;
+
+(* DEFLATE data that breaks the format. *)
+PROCEDURE BadBlocks;
+VAR s, i: INTEGER;
+
+  PROCEDURE No;
+  BEGIN Refuse(I.Deflate, I.Corrupt)
+  END No;
+
+  (* The code for lengths has only 1, and the repeats 16 and 18. *)
+  PROCEDURE Repeats;
+  BEGIN One(257, 1); distances.length[0] := 1; NoLengths; lengths.length[1] := 1; lengths.length[16] := 2; lengths.length[18] := 2; StartDynamic
+  END Repeats;
+
+BEGIN
+  Hex("07"); No; Hex("010300fdff616263"); No;              (* block type 3; length and complement differ *)
+  (* Reserved symbols, each placed so that a decoder which let it through would find nothing else wrong: length
+     symbols 286 and 287 followed by distance 1, distance symbols 30 and 31 after 41281 bytes of data. *)
+  FOR s := 286 TO 287 DO StartFixed; Literal(97); Literal(s); P.Put(b, 0, 32); No END;
+  FOR s := 30 TO 31 DO
+    StartFixed; Literal(97); FOR i := 1 TO 160 DO Literal(285); Distance(0) END; Literal(257); Distance(s); P.Put(b, 0, 32); No
+  END;
+  StartFixed; Literal(257); Distance(0); Literal(256); No;                  (* no history at all *)
+  StartFixed; Literal(97); Literal(257); Distance(1); Literal(256); No;     (* one byte too far *)
+  One(287, 1); distances.length[0] := 1; Dynamic; Literal(256); No;         (* 287 literal codes *)
+  One(257, 31); distances.length[0] := 1; Dynamic; Literal(256); No;        (* 31 distance codes *)
+  (* The code for lengths has too many codes, too few, and only one, which is too few as well. *)
+  One(257, 1); distances.length[0] := 1; lengths.length[16] := 4; Dynamic; Literal(256); No;
+  One(257, 1); distances.length[0] := 1; lengths.length[15] := 0; StartDynamic; Literal(256); No;
+  One(257, 1); distances.length[0] := 1; NoLengths; lengths.length[1] := 1; StartDynamic; Literal(256); No;
+  One(257, 1); distances.length[0] := 1; NoLengths; lengths.length[1] := 1; StartDynamic; P.Put(b, 0, 16); No;    (* and it is refused at once *)
+  Repeats; Length(16, 0, 2); Literal(256); No;                              (* repeat with nothing before it *)
+  Repeats; Length(18, 127, 7); Length(18, 127, 7); Literal(256); No;        (* repeat past the end *)
+  Tables(257, 1); literals.length[97] := 1; literals.length[98] := 1; distances.length[0] := 1; Dynamic; Literal(97); No;    (* no end *)
+  One(257, 1); literals.length[98] := 1; distances.length[0] := 1; Dynamic; Literal(256); No;                (* too many literal codes *)
+  Tables(257, 1); literals.length[97] := 2; literals.length[256] := 2; distances.length[0] := 1; Dynamic; Literal(256); No;   (* too few *)
+  One(257, 3); FOR i := 0 TO 2 DO distances.length[i] := 1 END; Dynamic; Literal(256); No;                   (* too many distance codes *)
+  One(257, 2); FOR i := 0 TO 1 DO distances.length[i] := 2 END; Dynamic; Literal(256); No;                   (* too few *)
+  Run(1); Dynamic; Literal(97); Literal(257); P.PutCode(b, 0, 1); No;                                        (* a distance without codes *)
+  Run(1); distances.length[0] := 1; Dynamic; Literal(97); Literal(257); P.PutCode(b, 1, 1); No;              (* the unused code *)
+  Tables(257, 1); literals.length[256] := 1; Dynamic; P.PutCode(b, 1, 1); No
+END BadBlocks;
+
+(* aaaa as zlib packs it, with these two bytes at the start and one bit of the last bytes turned. *)
+PROCEDURE BadZlib;
+VAR i: INTEGER;
+
+  PROCEDURE Framed(head: STRING; status: INTEGER);
+  BEGIN Hex(head); Raw(4); Hex("03ce0185"); Refuse(I.Zlib, status)
+  END Framed;
+
+BEGIN
+  Framed("789d", I.Corrupt); Framed("7709", I.Unsupported); Framed("881c", I.Corrupt);
+  Framed("7820", I.Unsupported);                (* asks for a dictionary *)
+  FOR i := 1 TO 4 DO Hex("789c"); Raw(4); Hex("03ce0185"); b.at[b.n - i] := ORD(BITS(b.at[b.n - i]) / {0}); Refuse(I.Zlib, I.Corrupt) END
+END BadZlib;
+
+PROCEDURE BadGzip;
+VAR i: INTEGER;
+
+  PROCEDURE Good;
+  BEGIN Member(1, 4, 0, "", "", "", 0)
+  END Good;
+
+  PROCEDURE Changed(at, value, status: INTEGER);
+  BEGIN Good; b.at[at] := value; Refuse(I.Gzip, status)
+  END Changed;
+
+BEGIN
+  Changed(0, 1EH, I.Corrupt); Changed(1, 8CH, I.Corrupt); Changed(2, 7, I.Unsupported);
+  Changed(3, 32, I.Unsupported); Changed(3, 64, I.Unsupported); Changed(3, 128, I.Unsupported);
+  Member(1, 4, 2, "", "", "", 1); Refuse(I.Gzip, I.Corrupt); Member(1, 4, 2, "", "", "", 8000H); Refuse(I.Gzip, I.Corrupt);
+  FOR i := 1 TO 8 DO Good; b.at[b.n - i] := ORD(BITS(b.at[b.n - i]) / {4}); Refuse(I.Gzip, I.Corrupt) END;
+  Good; Hex("000000000000000000000000"); Refuse(I.Members, I.Corrupt);      (* some readers skip zeros here; RFC 1952 has no padding *)
+  Good; Hex("6a756e6b"); Refuse(I.Members, I.Corrupt)
+END BadGzip;
+
+(* Long codes that do not fit together: too few and too many, of the literals and of the distances. *)
+PROCEDURE BadDeep;
+
+  PROCEDURE No;
+  VAR size: INTEGER;
+  BEGIN Dynamic; size := Letters(9); Refuse(I.Deflate, I.Corrupt)
+  END No;
+
+BEGIN
+  Deep; literals.length[257] := 15; No; Deep; literals.length[200] := 15; No;
+  Deep; distances.length[2] := 15; No; Deep; distances.length[2] := 13; No
+END BadDeep;
+
+PROCEDURE Print*(present: STRING);
+CONST Head = """
+MODULE Fixtures;
+(* Generated by tests/oracle. zlib itself made the streams 2 to 29, and the DEFLATE data inside the zlib and gzip ones. Do not edit. *)
+IMPORT D := Compress.Decoder;
+
+CONST Good* = 42; Bad* = 54;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+RETURN n
+END Digit;
+
+PROCEDURE Hex(text: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; VAR n: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  n := 0; i := 0;
+  WHILE i < LEN(text) DO
+    IF text[i] = 10 THEN INC(i)
+    ELSE dst[n] := 16 * Digit(text[i]) + Digit(text[i + 1]); INC(n); INC(i, 2)
+    END
+  END
+END Hex;
+""";
+VAR part: Bytes.Range; sent: INTEGER; report: F.Report;
+BEGIN
+  ASSERT(F.ReadAll(present, 1000000, stored, report) = IO.Ok);
+  Say(Head);
+  Say("\n\nPROCEDURE Valid*(i: INTEGER; VAR format, kind, size: INTEGER; VAR packed: ARRAY OF BYTE; VAR n: INTEGER);\nBEGIN\n  CASE i OF\n");
+  Valid; ASSERT(count = 42); count := 0;
+  Say("  END\nEND Valid;\n\nPROCEDURE Invalid*(i: INTEGER; VAR format, status: INTEGER; VAR packed: ARRAY OF BYTE; VAR n: INTEGER);\nBEGIN\n  CASE i OF\n");
+  BadBlocks; BadZlib; BadGzip; BadDeep; ASSERT(count = 54); Say("  END\nEND Invalid;\nEND Fixtures.\n");
+  part.start := 0; part.count := output.n; ASSERT(Out.WriteAllRange(Out.Stdout, output.at, part, sent) = IO.Ok)
+END Print;
+END Making.

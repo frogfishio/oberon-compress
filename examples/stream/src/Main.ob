@@ -1,0 +1,43 @@
+MODULE Main;
+(* Compress and decompress through small windows. The streams use fixed memory and no heap. *)
+IMPORT E := Compress.Encoder, D := Compress.Decoder, Bytes, IO, IO.Console;
+
+CONST Limit = 1000000;
+VAR encoder: E.Encoder; decoder: D.Decoder; packed: ARRAY 500 OF BYTE; size: INTEGER;
+
+(* Here the whole result fits in packed. Otherwise empty the room after each NeedOutput. *)
+PROCEDURE Pack;
+VAR text: ARRAY 27 OF BYTE; input, room: Bytes.Range; line: INTEGER;
+BEGIN
+  text := "All work and no play makes\n"::bytes;
+  room.start := 0; room.count := LEN(packed);
+  ASSERT(E.Open(encoder, E.Gzip) = E.Ok);
+  FOR line := 1 TO 100 DO
+    input.start := 0; input.count := LEN(text);
+    ASSERT(E.Step(encoder, text, input, packed, room) = E.NeedInput)
+  END;
+  ASSERT(E.Finish(encoder, packed, room) = E.Done);
+  size := room.start
+END Pack;
+
+PROCEDURE Unpack(): INTEGER;
+VAR window: ARRAY 64 OF BYTE; input, room, part: Bytes.Range; status, sent: INTEGER;
+BEGIN
+  input.start := 0; input.count := size;   (* could also arrive in pieces *)
+  status := D.Open(decoder, D.Gzip, Limit);
+  IF status = D.Ok THEN
+    REPEAT
+      room.start := 0; room.count := LEN(window);
+      status := D.Step(decoder, packed, input, window, room);
+      part.start := 0; part.count := room.start;   (* what this step wrote *)
+      ASSERT(Console.WriteAllRange(Console.Stdout, window, part, sent) = IO.Ok)
+    UNTIL status # D.NeedOutput;
+    IF status = D.NeedInput THEN status := D.Finish(decoder) END   (* no more input: Truncated *)
+  END
+RETURN status
+END Unpack;
+
+PROCEDURE main(): INTEGER;
+BEGIN Pack; ASSERT(Unpack() = D.Done)
+RETURN 0 END main;
+END Main.

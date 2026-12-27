@@ -1,0 +1,241 @@
+MODULE Inflate;
+(* A second decoder for DEFLATE, zlib and gzip, written from RFC 1951, 1950 and 1952 and not from the
+   library, with which it shares nothing. The whole input and output are in memory, so a copy needs no
+   window, and a code is found in a table with one place for each string of up to 15 bits. *)
+IMPORT P := Packed;
+
+CONST
+  (* Formats and statuses as in Compress *)
+  Deflate* = 1; Zlib* = 2; Gzip* = 3; Members* = 4;
+  Ok* = 0; TooLarge* = 2; Truncated* = 3; Corrupt* = 4; Unsupported* = 5; Trailing* = 6;
+  MaxText = 65535;
+
+TYPE
+  Lookup = RECORD longest: INTEGER; symbol: ARRAY 65536 OF INTEGER END;    (* by the bits with a 1 before them; symbol + 1 *)
+
+VAR
+  at, status, limit, member: INTEGER;        (* at: the next bit; member: where the output of this member starts *)
+  main, far: Lookup;
+  base, extra, farBase, farExtra: ARRAY 32 OF INTEGER;
+
+PROCEDURE Fail(why: INTEGER);
+BEGIN IF status = Ok THEN status := why END
+END Fail;
+
+PROCEDURE Bits(packed: P.Buffer; count: INTEGER): INTEGER;
+VAR value, i: INTEGER;
+BEGIN
+  value := 0;
+  IF at + count > 8 * packed.n THEN Fail(Truncated); at := 8 * packed.n
+  ELSE FOR i := 0 TO count - 1 DO IF ODD(ASR(packed.at[at DIV 8], at MOD 8)) THEN INC(value, LSL(1, i)) END; INC(at) END
+  END
+RETURN value
+END Bits;
+
+(* Enter or remove the codes of c. *)
+PROCEDURE Fill(VAR t: Lookup; c: P.Code; enter: BOOLEAN);
+VAR i, place: INTEGER;
+BEGIN
+  t.longest := 0;
+  FOR i := 0 TO c.count - 1 DO
+    IF c.length[i] > 0 THEN
+      place := LSL(1, c.length[i]) + c.code[i]; IF enter THEN t.symbol[place] := i + 1 ELSE t.symbol[place] := 0 END;
+      IF c.length[i] > t.longest THEN t.longest := c.length[i] END
+    END
+  END
+END Fill;
+
+PROCEDURE Symbol(packed: P.Buffer; t: Lookup): INTEGER;
+VAR place, depth, found: INTEGER;
+BEGIN
+  place := 1; depth := 0; found := 0;
+  REPEAT
+    place := 2 * place + Bits(packed, 1); INC(depth);
+    IF status = Ok THEN found := t.symbol[place]; IF (found = 0) & (depth >= t.longest) THEN Fail(Corrupt) END END
+  UNTIL (found > 0) OR (status # Ok)
+RETURN found - 1
+END Symbol;
+
+(* How the strings of 15 bits are used: 0 if each belongs to a code, more if some do not, less if some
+   belong to two. *)
+PROCEDURE Unused(c: P.Code): INTEGER;
+VAR i, left: INTEGER;
+BEGIN left := 32768; FOR i := 0 TO c.count - 1 DO IF c.length[i] > 0 THEN DEC(left, LSL(1, 15 - c.length[i])) END END
+RETURN left
+END Unused;
+
+(* As in zlib, a code may be incomplete only if it has nothing longer than one bit. *)
+PROCEDURE Usable(c: P.Code): BOOLEAN;
+VAR i: INTEGER; short: BOOLEAN;
+BEGIN short := TRUE; FOR i := 0 TO c.count - 1 DO short := short & (c.length[i] <= 1) END
+RETURN (Unused(c) = 0) OR short & (Unused(c) > 0)
+END Usable;
+
+PROCEDURE Emit(VAR data: P.Buffer; byte: INTEGER);
+BEGIN IF data.n = limit THEN Fail(TooLarge) ELSE data.at[data.n] := byte; INC(data.n) END
+END Emit;
+
+PROCEDURE Stored(packed: P.Buffer; VAR data: P.Buffer);
+VAR both, count, byte: INTEGER;
+BEGIN
+  at := (at + 7) DIV 8 * 8; both := Bits(packed, 32); count := both MOD 65536;
+  IF (status = Ok) & (both DIV 65536 # 65535 - count) THEN Fail(Corrupt) END;
+  WHILE (count > 0) & (status = Ok) DO byte := Bits(packed, 8); IF status = Ok THEN Emit(data, byte) END; DEC(count) END
+END Stored;
+
+PROCEDURE Body(packed: P.Buffer; VAR data: P.Buffer);
+VAR symbol, length, distance: INTEGER;
+BEGIN
+  REPEAT
+    symbol := Symbol(packed, main);
+    IF status # Ok THEN
+    ELSIF symbol < 256 THEN Emit(data, symbol)
+    ELSIF symbol > 285 THEN Fail(Corrupt)
+    ELSIF symbol > 256 THEN
+      length := base[symbol - 257] + Bits(packed, extra[symbol - 257]);
+      IF status = Ok THEN
+        symbol := Symbol(packed, far);
+        IF status = Ok THEN
+          IF symbol > 29 THEN Fail(Corrupt)
+          ELSE
+            distance := farBase[symbol] + Bits(packed, farExtra[symbol]); IF distance > data.n - member THEN Fail(Corrupt) END;
+            WHILE (length > 0) & (status = Ok) DO Emit(data, data.at[data.n - distance]); DEC(length) END
+          END
+        END
+      END;
+      symbol := 0
+    END
+  UNTIL (symbol = 256) OR (status # Ok)
+END Body;
+
+(* The lengths of the two codes of a dynamic block: RFC 1951, section 3.2.7. *)
+PROCEDURE ReadCodes(packed: P.Buffer; VAR literals, distances: P.Code);
+CONST Order = "\u{10}\u{11}\u{12}\0\u{8}\u{7}\u{9}\u{6}\u{a}\u{5}\u{b}\u{4}\u{c}\u{3}\u{d}\u{2}\u{e}\u{1}\u{f}";
+VAR lengths: P.Code; all: ARRAY 330 OF INTEGER; i, k, count, total, symbol, value: INTEGER;
+BEGIN
+  i := Bits(packed, 14); literals.count := 257 + i MOD 32; distances.count := 1 + i DIV 32 MOD 32; count := 4 + i DIV 1024;
+  IF (literals.count > 286) OR (distances.count > 30) THEN Fail(Corrupt) END; lengths.count := 19;
+  FOR i := 0 TO count - 1 DO IF status = Ok THEN lengths.length[ORD(Order[i])] := Bits(packed, 3) END END;
+  IF (status = Ok) & (Unused(lengths) # 0) THEN Fail(Corrupt) END;
+  IF status = Ok THEN
+    P.Assign(lengths); Fill(main, lengths, TRUE); total := literals.count + distances.count; i := 0;
+    WHILE (i < total) & (status = Ok) DO
+      symbol := Symbol(packed, main); count := 1; value := symbol;
+      IF symbol = 16 THEN count := 3 + Bits(packed, 2); IF i > 0 THEN value := all[i - 1] ELSE Fail(Corrupt) END
+      ELSIF symbol = 17 THEN count := 3 + Bits(packed, 3); value := 0
+      ELSIF symbol = 18 THEN count := 11 + Bits(packed, 7); value := 0
+      END;
+      IF i + count > total THEN Fail(Corrupt) END;
+      IF status = Ok THEN FOR k := 1 TO count DO all[i] := value; INC(i) END END
+    END;
+    Fill(main, lengths, FALSE);
+    IF status = Ok THEN
+      FOR i := 0 TO total - 1 DO IF i < literals.count THEN literals.length[i] := all[i] ELSE distances.length[i - literals.count] := all[i] END END;
+      IF (all[256] = 0) OR ~Usable(literals) OR ~Usable(distances) THEN Fail(Corrupt) END
+    END
+  END
+END ReadCodes;
+
+PROCEDURE Blocks(packed: P.Buffer; VAR data: P.Buffer);
+VAR last, kind: INTEGER; literals, distances, none: P.Code;
+BEGIN
+  REPEAT
+    kind := Bits(packed, 3); last := kind MOD 2; kind := kind DIV 2;
+    IF status # Ok THEN
+    ELSIF kind = 0 THEN Stored(packed, data)
+    ELSIF kind = 3 THEN Fail(Corrupt)
+    ELSE
+      literals := none; distances := none; IF kind = 1 THEN P.Fixed(literals, distances) ELSE ReadCodes(packed, literals, distances) END;
+      IF status = Ok THEN
+        P.Assign(literals); P.Assign(distances); Fill(main, literals, TRUE); Fill(far, distances, TRUE); Body(packed, data);
+        Fill(main, literals, FALSE); Fill(far, distances, FALSE)
+      END
+    END
+  UNTIL (last = 1) OR (status # Ok);
+  at := (at + 7) DIV 8 * 8
+END Blocks;
+
+PROCEDURE ZlibStream(packed: P.Buffer; VAR data: P.Buffer);
+VAR head, adler, i: INTEGER;
+BEGIN
+  head := Bits(packed, 16);
+  IF status = Ok THEN
+    IF (head MOD 256 * 256 + head DIV 256) MOD 31 # 0 THEN Fail(Corrupt)
+    ELSIF head MOD 16 # 8 THEN Fail(Unsupported)
+    ELSIF head DIV 16 MOD 16 > 7 THEN Fail(Corrupt)
+    ELSIF ODD(head DIV 8192) THEN Fail(Unsupported)
+    END
+  END;
+  IF status = Ok THEN Blocks(packed, data) END;
+  IF status = Ok THEN
+    IF 8 * packed.n - at < 32 THEN Fail(Truncated)
+    ELSE adler := 0; FOR i := 1 TO 4 DO adler := 256 * adler + Bits(packed, 8) END; IF adler # P.Adler(data, member, data.n) THEN Fail(Corrupt) END
+    END
+  END
+END ZlibStream;
+
+PROCEDURE SkipText(packed: P.Buffer);
+VAR count, byte: INTEGER;
+BEGIN
+  count := -1; REPEAT byte := Bits(packed, 8); INC(count) UNTIL (byte = 0) OR (status # Ok) OR (count = MaxText);
+  IF byte # 0 THEN Fail(TooLarge) END
+END SkipText;
+
+PROCEDURE GzipMember(packed: P.Buffer; VAR data: P.Buffer);
+VAR start, flags, i, count: INTEGER;
+
+  PROCEDURE Expect(low, high, why: INTEGER);
+  BEGIN flags := Bits(packed, 8); IF (status = Ok) & ((flags < low) OR (flags > high)) THEN Fail(why) END
+  END Expect;
+
+  PROCEDURE Check(count, value: INTEGER);
+  VAR x: INTEGER;
+  BEGIN x := Bits(packed, count); IF (status = Ok) & (x # value) THEN Fail(Corrupt) END
+  END Check;
+
+BEGIN
+  start := at DIV 8; Expect(1FH, 1FH, Corrupt); Expect(8BH, 8BH, Corrupt); Expect(8, 8, Unsupported); Expect(0, 31, Unsupported);
+  i := Bits(packed, 48);
+  IF (status = Ok) & (2 IN BITS(flags)) THEN count := Bits(packed, 16); WHILE (count > 0) & (status = Ok) DO i := Bits(packed, 8); DEC(count) END END;
+  IF (status = Ok) & (3 IN BITS(flags)) THEN SkipText(packed) END;
+  IF (status = Ok) & (4 IN BITS(flags)) THEN SkipText(packed) END;
+  IF (status = Ok) & (1 IN BITS(flags)) THEN Check(16, P.CRC(packed, start, at DIV 8) MOD 65536) END;
+  IF status = Ok THEN Blocks(packed, data) END;
+  IF status = Ok THEN Check(32, P.CRC(data, member, data.n)) END; IF status = Ok THEN Check(32, data.n - member) END
+END GzipMember;
+
+(* Decode the whole input, whose output must not be longer than most. data is right if the result is Ok. *)
+PROCEDURE Decode*(packed: P.Buffer; format, most: INTEGER; VAR data: P.Buffer): INTEGER;
+BEGIN
+  at := 0; status := Ok; limit := most; member := 0; P.Clear(data);
+  IF format = Deflate THEN Blocks(packed, data) ELSIF format = Zlib THEN ZlibStream(packed, data)
+  ELSE
+    GzipMember(packed, data);
+    WHILE (format = Members) & (status = Ok) & (at < 8 * packed.n) DO member := data.n; GzipMember(packed, data) END
+  END;
+  IF (status = Ok) & (at < 8 * packed.n) THEN Fail(Trailing) END
+RETURN status
+END Decode;
+
+(* The numbers of a length, 3 to 258, and of a distance: symbol, extra bits and their value. *)
+PROCEDURE SplitLength*(length: INTEGER; VAR symbol, value, count: INTEGER);
+VAR i: INTEGER;
+BEGIN i := 28; WHILE base[i] > length DO DEC(i) END; symbol := 257 + i; value := length - base[i]; count := extra[i]
+END SplitLength;
+
+PROCEDURE SplitDistance*(distance: INTEGER; VAR symbol, value, count: INTEGER);
+VAR i: INTEGER;
+BEGIN i := 29; WHILE farBase[i] > distance DO DEC(i) END; symbol := i; value := distance - farBase[i]; count := farExtra[i]
+END SplitDistance;
+
+(* The tables of RFC 1951, section 3.2.5: lengths grow by one bit every four symbols, distances every two. *)
+PROCEDURE SetUp;
+VAR i, next: INTEGER;
+BEGIN
+  next := 3; FOR i := 0 TO 27 DO IF i < 8 THEN extra[i] := 0 ELSE extra[i] := i DIV 4 - 1 END; base[i] := next; INC(next, LSL(1, extra[i])) END;
+  base[28] := 258; extra[28] := 0;
+  next := 1; FOR i := 0 TO 29 DO IF i < 4 THEN farExtra[i] := 0 ELSE farExtra[i] := i DIV 2 - 1 END; farBase[i] := next; INC(next, LSL(1, farExtra[i])) END
+END SetUp;
+
+BEGIN SetUp
+END Inflate.

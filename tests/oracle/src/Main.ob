@@ -1,0 +1,24 @@
+MODULE Main;
+(* The library beside a second decoder, Inflate, and beside the gzip of the system:
+     oracle [SEED [ROUNDS]]   compare the library with Inflate on seeded data and streams: Differential.ob
+     oracle fixtures FILE     write the streams of tests/stream to standard output; FILE is their present file: Making.ob, same.sh
+     oracle write FOLDER      write seeded files, plain and packed by the library: Exchange.ob, gzip.sh
+     oracle read FOLDER       read what gzip packed there, and compare: Exchange.ob, gzip.sh *)
+IMPORT Differential, Making, Exchange, Process, Text;
+
+PROCEDURE main(): INTEGER;
+VAR what, name: STRING; seed, rounds, at: INTEGER;
+BEGIN
+  seed := 1; rounds := 600; what := ""; name := "";
+  IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, what) = Process.Ok) END;
+  IF Process.ArgumentCount() > 1 THEN ASSERT(Process.Argument(1, name) = Process.Ok) END;
+  IF what = "fixtures" THEN Making.Print(name)
+  ELSIF what = "write" THEN Exchange.WriteAll(name)
+  ELSIF what = "read" THEN Exchange.ReadAll(name)
+  ELSE
+    IF what # "" THEN ASSERT(Text.ParseInt(what, seed, at) = 0) END;
+    IF name # "" THEN ASSERT(Text.ParseInt(name, rounds, at) = 0) END;
+    Differential.Compare(seed, rounds)
+  END
+RETURN 0 END main;
+END Main.

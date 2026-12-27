@@ -1,0 +1,7 @@
+(* Free of STRING, so that the streaming modules work without a heap. *)
+(** Internal: the numbers of the statuses. Programs read them from Compress, Compress.Decoder or Compress.Encoder. *)
+MODULE Compress.Status;
+CONST Ok* = 0; InvalidRange* = 1; TooLarge* = 2; Truncated* = 3;
+      Corrupt* = 4; Unsupported* = 5; TrailingData* = 6; InvalidState* = 7;
+      NeedInput* = 8; NeedOutput* = 9; Done* = 10;
+END Compress.Status.

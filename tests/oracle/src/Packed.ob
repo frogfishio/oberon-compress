@@ -1,0 +1,99 @@
+MODULE Packed;
+(* Packed data, written bit by bit as RFC 1951 orders the bits, and the checksums of RFC 1950 and
+   RFC 1952. Written from the RFCs, and shares nothing with the library. *)
+
+CONST Size* = 1000000; Longest* = 15;
+
+TYPE
+  Buffer* = RECORD n*: INTEGER; free: INTEGER; at*: ARRAY Size OF BYTE END;    (* free: unused bits in the last byte *)
+  (* A Huffman code by the lengths of its symbols, 0 for an unused one. *)
+  Code* = RECORD count*: INTEGER; length*: ARRAY 330 OF BYTE; code*: ARRAY 330 OF INTEGER END;
+
+VAR table: ARRAY 256 OF INTEGER;
+
+PROCEDURE Clear*(VAR b: Buffer);
+BEGIN b.n := 0; b.free := 0
+END Clear;
+
+(* The unused bits of the last byte stay zero. *)
+PROCEDURE Align*(VAR b: Buffer);
+BEGIN b.free := 0
+END Align;
+
+(* A number of so many bits, the lowest bit first. *)
+PROCEDURE Put*(VAR b: Buffer; value, count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO
+    IF b.free = 0 THEN b.at[b.n] := 0; INC(b.n); b.free := 8 END;
+    IF ODD(ASR(value, i)) THEN b.at[b.n - 1] := b.at[b.n - 1] + LSL(1, 8 - b.free) END; DEC(b.free)
+  END
+END Put;
+
+(* The bits of a Huffman code, the highest bit first. *)
+PROCEDURE PutCode*(VAR b: Buffer; code, count: INTEGER);
+BEGIN WHILE count > 0 DO DEC(count); Put(b, ASR(code, count) MOD 2, 1) END
+END PutCode;
+
+PROCEDURE PutSymbol*(VAR b: Buffer; c: Code; symbol: INTEGER);
+BEGIN ASSERT(c.length[symbol] > 0); PutCode(b, c.code[symbol], c.length[symbol])
+END PutSymbol;
+
+(* Give the symbols their codes: RFC 1951, section 3.2.2. *)
+PROCEDURE Assign*(VAR c: Code);
+VAR length, symbol, code: INTEGER;
+BEGIN
+  code := 0;
+  FOR length := 1 TO Longest DO
+    FOR symbol := 0 TO c.count - 1 DO IF c.length[symbol] = length THEN c.code[symbol] := code; INC(code) END END;
+    code := 2 * code
+  END
+END Assign;
+
+(* The code of a block of type 1. *)
+PROCEDURE Fixed*(VAR literals, distances: Code);
+VAR i: INTEGER;
+BEGIN
+  literals.count := 288; distances.count := 32;
+  FOR i := 0 TO 287 DO
+    IF i < 144 THEN literals.length[i] := 8 ELSIF i < 256 THEN literals.length[i] := 9 ELSIF i < 280 THEN literals.length[i] := 7
+    ELSE literals.length[i] := 8
+    END
+  END;
+  FOR i := 0 TO 31 DO distances.length[i] := 5 END; Assign(literals); Assign(distances)
+END Fixed;
+
+PROCEDURE CRC*(data: Buffer; from, to: INTEGER): INTEGER;
+VAR i, crc: INTEGER;
+BEGIN
+  crc := 0FFFFFFFFH; FOR i := from TO to - 1 DO crc := ORD(BITS(table[ORD(BITS(crc MOD 256) / BITS(data.at[i]))]) / BITS(crc DIV 256)) END
+RETURN 0FFFFFFFFH - crc
+END CRC;
+
+PROCEDURE Adler*(data: Buffer; from, to: INTEGER): INTEGER;
+VAR i, a, b: INTEGER;
+BEGIN a := 1; b := 0; FOR i := from TO to - 1 DO a := (a + data.at[i]) MOD 65521; b := (b + a) MOD 65521 END
+RETURN 65536 * b + a
+END Adler;
+
+(* A number of so many bytes, the lowest first. *)
+PROCEDURE PutBytes*(VAR b: Buffer; value, count: INTEGER);
+BEGIN Align(b); Put(b, value, 8 * count)
+END PutBytes;
+
+(* The end of a zlib stream, with the highest byte first. *)
+PROCEDURE PutAdler*(VAR b: Buffer; adler: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 3 TO 0 BY -1 DO PutBytes(b, ASR(adler, 8 * i) MOD 256, 1) END
+END PutAdler;
+
+PROCEDURE SetUp;
+VAR i, k, x: INTEGER;
+BEGIN
+  FOR i := 0 TO 255 DO
+    x := i; FOR k := 1 TO 8 DO IF ODD(x) THEN x := ORD(BITS(x DIV 2) / BITS(0EDB88320H)) ELSE x := x DIV 2 END END; table[i] := x
+  END
+END SetUp;
+
+BEGIN SetUp
+END Packed.

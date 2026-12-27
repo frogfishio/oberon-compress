@@ -1,0 +1,71 @@
+(** Internal: length and distance symbols of RFC 1951, section 3.2.5. Programs use Compress.Gzip and the other formats. *)
+MODULE Compress.Codes;
+CONST EndOfBlock* = 256; FirstLength* = 257; LastLength* = 285; LastDistance* = 29;   (* LIMITS.md#fixed-by-the-standard *)
+      MinMatch* = 3; MaxMatch* = 258; Window* = 32768;   (* LIMITS.md#fixed-by-the-standard *)
+      (** The order in which code length code lengths are sent: RFC 1951, section 3.2.7. *)
+      Order* = "\u{10}\u{11}\u{12}\u{0}\u{8}\u{7}\u{9}\u{6}\u{A}\u{5}\u{B}\u{4}\u{C}\u{3}\u{D}\u{2}\u{E}\u{1}\u{F}"::bytes;
+
+PROCEDURE LengthBits*(symbol: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (symbol < 265) OR (symbol = LastLength) THEN n := 0 ELSE n := (symbol - 261) DIV 4 END
+RETURN n
+END LengthBits;
+
+PROCEDURE LengthBase*(symbol: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF symbol = LastLength THEN n := MaxMatch
+  ELSIF symbol < 265 THEN n := symbol - 254   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE n := MinMatch + LSL(4 + (symbol - 265) MOD 4, LengthBits(symbol))
+  END
+RETURN n
+END LengthBase;
+
+PROCEDURE DistanceBits*(symbol: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF symbol < 4 THEN n := 0 ELSE n := symbol DIV 2 - 1 END
+RETURN n
+END DistanceBits;
+
+PROCEDURE DistanceBase*(symbol: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF symbol < 4 THEN n := symbol + 1 ELSE n := 1 + LSL(2 + symbol MOD 2, DistanceBits(symbol)) END
+RETURN n
+END DistanceBase;
+
+(* The place of the highest bit of n, from 1 to the longest distance. *)
+PROCEDURE Highest(n: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  at := 0;
+  IF n >= 256 THEN n := ASR(n, 8); at := 8 END;   (* LIMITS.md#bits-at-once *)
+  IF n >= 16 THEN n := ASR(n, 4); INC(at, 4) END;   (* LIMITS.md#bits-at-once *)
+  IF n >= 4 THEN n := ASR(n, 2); INC(at, 2) END;   (* LIMITS.md#bits-at-once *)
+  IF n >= 2 THEN INC(at) END   (* LIMITS.md#bits-at-once *)
+RETURN at
+END Highest;
+
+(** The symbol whose lengths include this one, the opposite of LengthBase. *)
+PROCEDURE LengthSymbol*(length: INTEGER): INTEGER;
+VAR n, s: INTEGER;
+BEGIN
+  n := length - MinMatch;
+  IF length = MaxMatch THEN s := LastLength
+  ELSIF n < 8 THEN s := FirstLength + n   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE s := FirstLength + 4 * (Highest(n) - 2) + ASR(n, Highest(n) - 2)
+  END
+RETURN s
+END LengthSymbol;
+
+(** The symbol whose distances include this one, the opposite of DistanceBase. *)
+PROCEDURE DistanceSymbol*(distance: INTEGER): INTEGER;
+VAR n, s: INTEGER;
+BEGIN
+  n := distance - 1;
+  IF n < 4 THEN s := n ELSE s := 2 * (Highest(n) - 1) + ASR(n, Highest(n) - 1) END
+RETURN s
+END DistanceSymbol;
+END Compress.Codes.

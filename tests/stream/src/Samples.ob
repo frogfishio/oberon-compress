@@ -1,0 +1,24 @@
+MODULE Samples;
+(* The data in the streams of Fixtures. *)
+
+PROCEDURE Draw(VAR x: INTEGER): INTEGER;
+BEGIN x := (x * 1103515245 + 12345) MOD 80000000H
+RETURN x DIV 65536 MOD 256
+END Draw;
+
+PROCEDURE Make*(kind, n: INTEGER; VAR data: ARRAY OF BYTE);
+VAR i, x, a, b: INTEGER;
+BEGIN
+  x := 1;
+  FOR i := 0 TO n - 1 DO
+    IF kind = 1 THEN data[i] := 97
+    ELSIF kind = 2 THEN data[i] := Draw(x)
+    ELSIF (kind = 4) & (i >= 3000) THEN data[i] := data[i - 3000]
+    ELSE
+      a := Draw(x) MOD 16; b := Draw(x) MOD 16;
+      IF b < a THEN a := b END;
+      data[i] := 97 + a
+    END
+  END
+END Make;
+END Samples.

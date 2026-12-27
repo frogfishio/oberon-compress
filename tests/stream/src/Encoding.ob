@@ -1,0 +1,206 @@
+MODULE Encoding;
+(* The streaming encoder, checked with the decoder, which is itself checked with zlib's data. *)
+IMPORT E := Compress.Encoder, D := Compress.Decoder, Samples, Bytes;
+
+CONST Big = 100000; Max = 9223372036854775807;
+
+VAR data, back: ARRAY Big OF BYTE; packed, again: ARRAY Big + 1000 OF BYTE;
+
+PROCEDURE Set(VAR r: Bytes.Range; start, count: INTEGER);
+BEGIN r.start := start; r.count := count
+END Set;
+
+(* Encode data[0 .. n) in parts of at most chunk bytes, into windows of at most window bytes. *)
+PROCEDURE Encode(VAR e: E.Encoder; n, chunk, window: INTEGER; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR input, room: Bytes.Range; status, used, written: INTEGER;
+
+  PROCEDURE Window;
+  BEGIN
+    Set(room, written, LEN(dst) - written);
+    IF room.count > window THEN room.count := window END
+  END Window;
+
+BEGIN
+  used := 0; written := 0; Set(input, 0, 0);
+  REPEAT
+    IF input.count = 0 THEN
+      Set(input, used, n - used);
+      IF input.count > chunk THEN input.count := chunk END
+    END;
+    Window; status := E.Step(e, data, input, dst, room);
+    ASSERT((status = E.NeedInput) & (input.count = 0) OR (status = E.NeedOutput) & (room.count = 0));
+    used := input.start; written := room.start
+  UNTIL (status = E.NeedInput) & (used = n);
+  REPEAT
+    Window; status := E.Finish(e, dst, room);
+    ASSERT((status = E.Done) OR (status = E.NeedOutput) & (room.count = 0)); written := room.start
+  UNTIL status = E.Done
+RETURN written
+END Encode;
+
+(* packed[0 .. size) must be exactly one stream holding data[0 .. n). *)
+PROCEDURE Verify(format, size, n: INTEGER);
+VAR d: D.Decoder; input, room: Bytes.Range; i, wrong: INTEGER;
+BEGIN
+  ASSERT(D.Open(d, format, n) = D.Ok); Set(input, 0, size); Set(room, 0, n);
+  ASSERT(D.Step(d, packed, input, back, room) = D.Done);
+  ASSERT((input.count = 0) & (room.count = 0)); wrong := 0;
+  FOR i := 0 TO n - 1 DO IF back[i] # data[i] THEN INC(wrong) END END;
+  ASSERT(wrong = 0)
+END Verify;
+
+PROCEDURE Trip(format, kind, n: INTEGER; VAR size: INTEGER);
+VAR e: E.Encoder; i, chunk: INTEGER;
+BEGIN
+  Samples.Make(kind, n, data);
+  ASSERT(E.Open(e, format) = E.Ok); size := Encode(e, n, n + 1, LEN(packed), packed); Verify(format, size, n);
+  (* The way the bytes are divided makes no difference to the result. The encoder is reused. *)
+  IF n < 1000 THEN chunk := 1 ELSE chunk := 7001 END;
+  ASSERT(E.Open(e, format) = E.Ok); ASSERT(Encode(e, n, chunk, chunk, again) = size);
+  FOR i := 0 TO size - 1 DO ASSERT(again[i] = packed[i]) END
+END Trip;
+
+(* Around the block and window sizes. Incompressible data grows by six bytes a block at most. *)
+PROCEDURE Sizes;
+VAR i, n, kind, size: INTEGER; sizes: ARRAY 14 OF INTEGER;
+BEGIN
+  FOR i := 0 TO 4 DO sizes[i] := i END;
+  sizes[5] := 257; sizes[6] := 258; sizes[7] := 700; sizes[8] := 32767; sizes[9] := 32768;
+  sizes[10] := 32769; sizes[11] := 65536; sizes[12] := 65537; sizes[13] := Big;
+  FOR i := 0 TO 13 DO
+    n := sizes[i];
+    FOR kind := 1 TO 4 DO
+      Trip(E.Deflate + (i + kind) MOD 3, kind, n, size);
+      ASSERT(size <= n + 6 * (n DIV 32768 + 1) + 18)
+    END
+  END;
+  Trip(E.Deflate, 1, Big, size); ASSERT(size < 250);
+  Trip(E.Deflate, 4, Big, size); ASSERT(size < Big DIV 20);
+  Trip(E.Deflate, 3, Big, size); ASSERT(size < 55000)
+END Sizes;
+
+(* A repeat 32768 bytes back is the farthest that can be found, also after the buffer has moved. *)
+PROCEDURE Farthest;
+VAR e: E.Encoder; i, gap, size, near: INTEGER;
+BEGIN
+  FOR gap := 32768 TO 32769 DO
+    Samples.Make(2, gap, data);
+    FOR i := gap TO 98000 - 1 DO data[i] := data[i - gap] END;
+    ASSERT(E.Open(e, E.Deflate) = E.Ok); size := Encode(e, 98000, 98000, LEN(packed), packed);
+    Verify(D.Deflate, size, 98000);
+    IF gap = 32768 THEN near := size; ASSERT(near < 40000) ELSE ASSERT(size > 90000) END
+  END
+END Farthest;
+
+(* Stored blocks and others in turn: a stored block can follow another one at any bit position. *)
+PROCEDURE Mixed;
+VAR e: E.Encoder; i, lead, size: INTEGER;
+BEGIN
+  FOR lead := 0 TO 8 DO
+    Samples.Make(2, Big, data);
+    FOR i := 0 TO 32767 DO data[i] := 97 END;
+    FOR i := 0 TO lead - 1 DO data[i] := 200 + i END;
+    FOR i := 65536 TO 90000 DO data[i] := 98 END;
+    ASSERT(E.Open(e, E.Zlib) = E.Ok); size := Encode(e, Big, Big, LEN(packed), packed);
+    Verify(D.Zlib, size, Big); ASSERT(size < 44000)
+  END
+END Mixed;
+
+(* data[0 .. n) as records of `length` bytes behind `lead` bytes that never repeat: one field of `width` bytes changes, and the rest stays.
+   The result is the packed size. *)
+PROCEDURE Records(length, width, lead, n: INTEGER; counted: BOOLEAN): INTEGER;
+VAR e: E.Encoder; same: ARRAY 70 OF BYTE; i, k, field, x, size: INTEGER;
+
+  PROCEDURE Draw(): INTEGER;
+  BEGIN x := (x * 1103515245 + 12345) MOD 80000000H
+  RETURN x DIV 65536 MOD 256
+  END Draw;
+
+BEGIN
+  x := 1000 * length + width; field := Draw() MOD (length - width + 1);
+  FOR i := 0 TO length - 1 DO same[i] := Draw() END;
+  FOR i := 0 TO lead - 1 DO data[i] := Draw() END;
+  FOR i := lead TO n - 1 DO
+    k := (i - lead) MOD length;
+    IF (k < field) OR (k >= field + width) THEN data[i] := same[k]
+    ELSIF counted THEN data[i] := ASR((i - lead) DIV length * 7919, 8 * (k - field)) MOD 256
+    ELSE data[i] := Draw()
+    END
+  END;
+  ASSERT(E.Open(e, E.Deflate) = E.Ok); size := Encode(e, n, n, LEN(packed), packed); Verify(D.Deflate, size, n)
+RETURN size
+END Records;
+
+(* Where nothing repeated for a while, repeats are still found at once, whatever the length of a record is and wherever it begins. So the
+   bytes in front cost their own size, and next to nothing more. *)
+PROCEDURE Found;
+VAR length, lead, alone: INTEGER;
+
+  PROCEDURE Behind(width: INTEGER; counted: BOOLEAN);
+  BEGIN
+    alone := Records(length, width, 0, 12000, counted);
+    ASSERT(Records(length, width, lead, lead + 12000, counted) <= lead + alone + alone DIV 50 + 60)
+  END Behind;
+
+BEGIN
+  FOR length := 5 TO 70 DO lead := 200 + 5 * length MOD 16; Behind(1 + length MOD 3, FALSE); Behind(4, TRUE) END;
+  FOR lead := 200 TO 215 DO
+    FOR length := 15 TO 17 DO Behind(4, TRUE); Behind(length DIV 2, FALSE) END;
+    length := 8; Behind(2, TRUE); Behind(4, FALSE); length := 30; Behind(4, TRUE); length := 32; Behind(4, TRUE); length := 48; Behind(4, TRUE)
+  END
+END Found;
+
+(* Lines of a log, with the time and a number in the middle of 40 bytes and more that are always the same. A repeat of some 20 bytes often
+   gives way to a longer one that begins a byte later. *)
+PROCEDURE Log;
+CONST Line = "2026-12-28 10:mm:ss worker finished the request with number nnnnnn and gave an answer of rrrr bytes\n"::bytes; Lines = 1000;
+VAR e: E.Encoder; i, k, at, x, size: INTEGER;
+
+  PROCEDURE Digits(at, count, n: INTEGER);
+  BEGIN WHILE count > 0 DO DEC(count); data[at + count] := 48 + n MOD 10; n := n DIV 10 END
+  END Digits;
+
+BEGIN
+  x := 1;
+  FOR i := 0 TO Lines - 1 DO
+    at := i * LEN(Line); FOR k := 0 TO LEN(Line) - 1 DO data[at + k] := Line[k] END; x := (x * 1103515245 + 12345) MOD 80000000H;
+    Digits(at + 14, 2, i DIV 60 MOD 60); Digits(at + 17, 2, i MOD 60); Digits(at + 60, 6, 100000 + i); Digits(at + 89, 4, x DIV 65536 MOD 9000)
+  END;
+  ASSERT(E.Open(e, E.Deflate) = E.Ok); size := Encode(e, Lines * LEN(Line), 5000, 5000, packed); Verify(D.Deflate, size, Lines * LEN(Line));
+  ASSERT(size <= 8700)
+END Log;
+
+(* zlib level 1 gives these same bytes for empty input; the gzip header follows RFC 1952. *)
+PROCEDURE Framing;
+VAR e: E.Encoder; i: INTEGER;
+BEGIN
+  ASSERT(E.Open(e, E.Zlib) = E.Ok); ASSERT(Encode(e, 0, 1, 100, packed) = 8);
+  ASSERT((packed[0] = 78H) & (packed[1] = 1) & (packed[2] = 3) & (packed[3] = 0));
+  ASSERT((packed[4] = 0) & (packed[5] = 0) & (packed[6] = 0) & (packed[7] = 1));
+  ASSERT(E.Open(e, E.Gzip) = E.Ok); ASSERT(Encode(e, 0, 1, 100, packed) = 20);
+  ASSERT((packed[0] = 1FH) & (packed[1] = 8BH) & (packed[2] = 8) & (packed[9] = 255));
+  FOR i := 3 TO 8 DO ASSERT(packed[i] = 0) END
+END Framing;
+
+PROCEDURE Refusals;
+VAR e: E.Encoder; input, room: Bytes.Range;
+BEGIN
+  Set(input, 0, 1); Set(room, 0, 100);
+  ASSERT((E.Step(e, data, input, packed, room) = E.InvalidState) & (E.Finish(e, packed, room) = E.InvalidState));
+  ASSERT((E.Open(e, 0) = E.InvalidRange) & (E.Open(e, 1) = E.InvalidRange) & (E.Open(e, D.GzipMembers) = E.InvalidRange) & (E.Finish(e, packed, room) = E.InvalidState));
+  ASSERT(E.Open(e, E.Deflate) = E.Ok);
+  Set(input, Big, 1); ASSERT((E.Step(e, data, input, packed, room) = E.InvalidRange) & (input.start = Big) & (room.count = 100));
+  Set(input, 0, 1); Set(room, Max, Max);
+  ASSERT((E.Step(e, data, input, packed, room) = E.InvalidRange) & (E.Finish(e, packed, room) = E.InvalidRange));
+  ASSERT((input.count = 1) & (room.start = Max) & (room.count = Max));
+  Set(room, 0, 100); data[0] := 97; ASSERT(E.Step(e, data, input, packed, room) = E.NeedInput);
+  ASSERT(E.Finish(e, packed, room) = E.Done); Verify(D.Deflate, room.start, 1);
+  (* Nothing can follow Finish, and repeating it writes nothing. *)
+  Set(input, 0, 1); ASSERT((E.Step(e, data, input, packed, room) = E.InvalidState) & (input.count = 1));
+  Set(room, 5, 9); ASSERT((E.Finish(e, packed, room) = E.Done) & (room.start = 5) & (room.count = 9))
+END Refusals;
+
+PROCEDURE Test*;
+BEGIN Framing; Refusals; Sizes; Mixed; Farthest; Found; Log
+END Test;
+END Encoding.

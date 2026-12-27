@@ -1,0 +1,268 @@
+MODULE Main;
+(* The streaming decoder, without a heap. Encoding.ob tests the encoder, and Lengths.ob its codes. *)
+IMPORT Encoding, Lengths, D := Compress.Decoder, F := Fixtures, S := Samples, Bytes;
+
+CONST Big = 100000; Max = 9223372036854775807;
+
+VAR packed: ARRAY 40000 OF BYTE; expected, out: ARRAY Big + 1 OF BYTE; seed: INTEGER;
+
+PROCEDURE Set(VAR r: Bytes.Range; start, count: INTEGER);
+BEGIN r.start := start; r.count := count
+END Set;
+
+PROCEDURE Same(n: INTEGER);
+VAR i, wrong: INTEGER;
+BEGIN
+  wrong := 0;
+  FOR i := 0 TO n - 1 DO IF out[i] # expected[i] THEN INC(wrong) END END;
+  ASSERT(wrong = 0)
+END Same;
+
+PROCEDURE Good(status: INTEGER): BOOLEAN;
+RETURN (status = D.Done) OR (status = D.NeedInput)
+END Good;
+
+(* Feed packed[0 .. n) in parts of at most chunk bytes, into windows of at most window bytes.
+   Return the last status, after Finish if the input ran out, and the number of bytes written. *)
+PROCEDURE Run(VAR d: D.Decoder; n, chunk, window: INTEGER; VAR written, used: INTEGER): INTEGER;
+VAR input, room: Bytes.Range; status, before, start, turns: INTEGER;
+BEGIN
+  used := 0; written := 0; turns := 0; Set(input, 0, 0);
+  REPEAT
+    IF input.count = 0 THEN
+      Set(input, used, n - used);
+      IF input.count > chunk THEN input.count := chunk END
+    END;
+    Set(room, written, LEN(out) - written);
+    IF room.count > window THEN room.count := window END;
+    before := input.start + input.count; start := written + room.count;
+    status := D.Step(d, packed, input, out, room);
+    ASSERT((input.start + input.count = before) & (room.start + room.count = start));
+    ASSERT((status # D.NeedInput) OR (input.count = 0));
+    ASSERT((status # D.NeedOutput) OR (room.count = 0));
+    used := input.start; written := room.start;
+    INC(turns); ASSERT(turns <= 2 * (n + LEN(out)) + 4)
+  UNTIL ((status # D.NeedInput) & (status # D.NeedOutput)) OR ((status = D.NeedInput) & (used = n));
+  IF status = D.NeedInput THEN
+    status := D.Finish(d)
+  END
+RETURN status
+END Run;
+
+PROCEDURE Decode(format, n, limit, chunk, window: INTEGER; VAR written, used: INTEGER): INTEGER;
+VAR d: D.Decoder;
+BEGIN ASSERT(D.Open(d, format, limit) = D.Ok)
+RETURN Run(d, n, chunk, window, written, used)
+END Decode;
+
+(* Each valid fixture whole, byte by byte, at its exact limit, and one byte under it. *)
+PROCEDURE Valid;
+VAR i, format, kind, size, n, written, used: INTEGER;
+BEGIN
+  FOR i := 0 TO F.Good - 1 DO
+    F.Valid(i, format, kind, size, packed, n); S.Make(kind, size, expected);
+    ASSERT(Decode(format, n, size, n + 1, Big + 1, written, used) = D.Done);
+    ASSERT((written = size) & (used = n)); Same(size); (* whole *)
+    ASSERT(Decode(format, n, Max, 1, 1, written, used) = D.Done);
+    ASSERT((written = size) & (used = n)); Same(size); (* byte by byte *)
+    ASSERT(Decode(format, n, size, 7, 333, written, used) = D.Done);
+    ASSERT((written = size) & (used = n)); Same(size); (* in parts *)
+    IF size > 0 THEN
+      ASSERT(Decode(format, n, size - 1, n, Big + 1, written, used) = D.TooLarge);
+      ASSERT(written = size - 1); Same(size - 1)
+    END
+  END
+END Valid;
+
+(* Split small streams at every byte, and cut them at every byte. *)
+PROCEDURE Splits;
+VAR i, format, kind, size, n, cut, status: INTEGER; d, half: D.Decoder; input, room: Bytes.Range;
+BEGIN
+  FOR i := 0 TO F.Good - 1 DO
+    F.Valid(i, format, kind, size, packed, n);
+    IF n < 400 THEN
+      S.Make(kind, size, expected);
+      FOR cut := 0 TO n - 1 DO
+        ASSERT(D.Open(d, format, size) = D.Ok);
+        Set(input, 0, cut); Set(room, 0, size);
+        status := D.Step(d, packed, input, out, room);
+        ASSERT((status = D.NeedInput) & (input.count = 0)); Same(room.start);
+        half := d;
+        IF format # D.GzipMembers THEN
+          ASSERT((D.Finish(d) = D.Truncated) & (D.ErrorAt(d) = cut));
+          ASSERT((D.Finish(d) = D.Truncated) & (D.Step(d, packed, input, out, room) = D.Truncated))
+        END;
+        (* A copied decoder is independent: this one was never finished. *)
+        ASSERT(D.ErrorAt(half) = -1); Set(input, cut, n - cut);
+        status := D.Step(half, packed, input, out, room);
+        ASSERT(Good(status) & (input.count = 0) & (room.count = 0) & (D.Finish(half) = D.Done)); Same(size)
+      END
+    END
+  END
+END Splits;
+
+PROCEDURE Invalid;
+VAR i, k, format, want, n, written, used, place, bytes: INTEGER; d: D.Decoder; input, room: Bytes.Range;
+BEGIN
+  FOR i := 0 TO F.Bad - 1 DO
+    F.Invalid(i, format, want, packed, n);
+    ASSERT(D.Open(d, format, Big) = D.Ok); ASSERT(Run(d, n, 1, 1, written, used) = want); place := D.ErrorAt(d); bytes := written;
+    ASSERT(D.Open(d, format, Big) = D.Ok);
+    ASSERT(Run(d, n, n, Big + 1, written, used) = want);
+    ASSERT(D.ErrorAt(d) = used - 1);
+    ASSERT((D.ErrorAt(d) = place) & (written = bytes));
+    (* With more bytes behind it, whole symbols are read ahead. The place of the error stays the same. *)
+    FOR k := n TO n + 19 DO packed[k] := 0 END;
+    ASSERT(D.Open(d, format, Big) = D.Ok); ASSERT(Run(d, n + 20, n + 20, Big + 1, written, used) = want);
+    ASSERT((D.ErrorAt(d) = place) & (written = bytes) & (used = place + 1));
+    (* A failure is final: nothing moves until Open. *)
+    Set(input, 0, n); Set(room, 0, Big);
+    ASSERT((D.Step(d, packed, input, out, room) = want) & (D.Finish(d) = want));
+    ASSERT((input.start = 0) & (input.count = n) & (room.start = 0) & (room.count = Big))
+  END;
+  (* Reuse after failure. *)
+  packed[0] := 3; packed[1] := 0;
+  ASSERT(D.Open(d, D.Deflate, 0) = D.Ok);
+  ASSERT((Run(d, 2, 2, 1, written, used) = D.Done) & (written = 0) & (D.ErrorAt(d) = -1))
+END Invalid;
+
+(* abc in one stored block, with the error offset worked out by hand from RFC 1951. *)
+PROCEDURE Stored;
+VAR d: D.Decoder; written, used: INTEGER;
+BEGIN
+  packed := "\u{1}\u{3}\u{0}"::bytes; packed[3] := 0FCH; packed[4] := 0FFH;
+  packed[5] := 97; packed[6] := 98; packed[7] := 99; packed[8] := 77;
+  ASSERT((Decode(D.Deflate, 9, 3, 9, 3, written, used) = D.Done) & (written = 3) & (used = 8));
+  ASSERT((out[0] = 97) & (out[1] = 98) & (out[2] = 99));
+  packed[3] := 0FDH; ASSERT(D.Open(d, D.Deflate, 3) = D.Ok);
+  ASSERT((Run(d, 9, 9, 3, written, used) = D.Corrupt) & (D.ErrorAt(d) = 4) & (written = 0))
+END Stored;
+
+(* Done leaves the bytes that follow the stream for the caller. *)
+PROCEDURE Trailing;
+VAR i, j, format, kind, size, n, written, used: INTEGER;
+BEGIN
+  FOR i := 0 TO F.Good - 1 DO
+    F.Valid(i, format, kind, size, packed, n);
+    IF format # D.GzipMembers THEN
+      FOR j := n TO n + 8 DO packed[j] := 31 END;
+      ASSERT(Decode(format, n + 9, size, n + 9, Big + 1, written, used) = D.Done);
+      ASSERT((used = n) & (written = size))
+    END
+  END
+END Trailing;
+
+PROCEDURE Refusals;
+VAR d, never: D.Decoder; input, room: Bytes.Range;
+
+  PROCEDURE Refuse(a, b, c, e: INTEGER);
+  BEGIN
+    Set(input, a, b); Set(room, c, e);
+    ASSERT(D.Step(d, packed, input, out, room) = D.InvalidRange);
+    ASSERT((input.start = a) & (input.count = b) & (room.start = c) & (room.count = e))
+  END Refuse;
+
+BEGIN
+  Set(input, 0, 0); Set(room, 0, 0);
+  ASSERT((D.Step(never, packed, input, out, room) = D.InvalidState) & (D.Finish(never) = D.InvalidState));
+  ASSERT((D.Open(never, 0, 1) = D.InvalidRange) & (D.Open(never, 1, 1) = D.InvalidRange) & (D.Open(never, 105, 1) = D.InvalidRange));
+  ASSERT(D.Open(never, 10, D.Gzip) = D.InvalidRange);          (* format and limit exchanged *)
+  ASSERT((D.Open(never, D.Gzip, -1) = D.InvalidRange) & (D.Finish(never) = D.InvalidState));
+  ASSERT(D.Open(d, D.Deflate, 10) = D.Ok);
+  Refuse(-1, 1, 0, 1); Refuse(0, -1, 0, 1); Refuse(1, LEN(packed), 0, 1); Refuse(LEN(packed) + 1, 0, 0, 1);
+  Refuse(0, 1, -1, 1); Refuse(0, 1, 0, -1); Refuse(0, 1, Max, Max); Refuse(0, 1, LEN(out), 1);
+  ASSERT(D.Open(d, 9, 1) = D.InvalidRange);
+  (* None of that disturbed the open stream. *)
+  packed[0] := 3; packed[1] := 0; Set(input, 0, 2); Set(room, LEN(out), 0);
+  ASSERT(D.Step(d, packed, input, out, room) = D.Done);
+  (* After Done nothing is read. *)
+  Set(input, 0, 2); ASSERT((D.Step(d, packed, input, out, room) = D.Done) & (input.count = 2) & (D.Finish(d) = D.Done))
+END Refusals;
+
+(* A match may reach back exactly 32768 bytes, over the end of the history, and no further
+   than the data goes. The last block is a fixed one: length 3, distance 32768, end of block. *)
+PROCEDURE Farthest;
+VAR size, i, written, used, status: INTEGER;
+BEGIN
+  S.Make(2, 32770, expected);
+  FOR size := 32767 TO 32769 DO
+    packed[0] := 0; packed[1] := size MOD 256; packed[2] := size DIV 256;
+    packed[3] := 255 - packed[1]; packed[4] := 255 - packed[2];
+    FOR i := 0 TO size - 1 DO packed[5 + i] := expected[i] END;
+    (* Bits in order: 1 10, 0000001, 11101 and thirteen 1 bits, 0000000. *)
+    packed[5 + size] := 3; packed[6 + size] := 0DEH; packed[7 + size] := 0FFH; packed[8 + size] := 0FH; packed[9 + size] := 0;
+    status := Decode(D.Deflate, size + 10, Big, 1000, 777, written, used);
+    IF size < 32768 THEN ASSERT((status = D.Corrupt) & (written = size))
+    ELSE
+      ASSERT((status = D.Done) & (written = size + 3));
+      FOR i := 0 TO 2 DO ASSERT(out[size + i] = expected[size - 32768 + i]) END
+    END
+  END
+END Farthest;
+
+(* The longest file name accepted, and one byte more. *)
+PROCEDURE Names;
+VAR d: D.Decoder; one, room: Bytes.Range; i, extra, status: INTEGER;
+BEGIN
+  FOR extra := 0 TO 1 DO
+    packed[0] := 1FH; packed[1] := 8BH; packed[2] := 8; packed[3] := 8;
+    FOR i := 4 TO 9 DO packed[i] := 0 END;
+    packed[10] := 65; packed[11] := 0;
+    ASSERT(D.Open(d, D.Gzip, 0) = D.Ok); Set(one, 0, 10); Set(room, 0, 0);
+    ASSERT(D.Step(d, packed, one, out, room) = D.NeedInput);
+    FOR i := 1 TO D.MaxText + extra DO
+      Set(one, 10, 1); status := D.Step(d, packed, one, out, room);
+      ASSERT((status = D.NeedInput) OR (i > D.MaxText))
+    END;
+    IF extra = 0 THEN Set(one, 11, 1); ASSERT(D.Step(d, packed, one, out, room) = D.NeedInput)
+    ELSE ASSERT((status = D.TooLarge) & (D.ErrorAt(d) = 10 + D.MaxText))
+    END
+  END
+END Names;
+
+PROCEDURE Draw(n: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 80000000H
+RETURN seed DIV 1024 MOD n
+END Draw;
+
+(* Damage valid streams. The result must be a status, and with a checksum never wrong data. *)
+PROCEDURE Damage;
+VAR round, i, format, kind, size, n, at, old, written, used, status, refused: INTEGER;
+BEGIN
+  seed := 20261226; refused := 0;
+  FOR i := 0 TO F.Good - 1 DO
+    F.Valid(i, format, kind, size, packed, n);
+    IF n < 1000 THEN
+      S.Make(kind, size, expected);
+      FOR round := 1 TO 150 DO
+        at := Draw(n); old := packed[at]; packed[at] := (old + 1 + Draw(255)) MOD 256;
+        status := Decode(format, n, 5000, 1 + Draw(n), 1 + Draw(300), written, used);
+        ASSERT((status = D.Done) OR (status = D.TooLarge) OR (status = D.Truncated)
+               OR (status = D.Corrupt) OR (status = D.Unsupported));
+        IF status # D.Done THEN INC(refused)
+        ELSIF format # D.Deflate THEN ASSERT(written = size); Same(size)
+        END;
+        packed[at] := old
+      END
+    END
+  END;
+  ASSERT(refused > 2000)
+END Damage;
+
+(* Random bytes behind each block type. *)
+PROCEDURE Noise;
+VAR round, i, status, written, used: INTEGER;
+BEGIN
+  seed := 7;
+  FOR round := 1 TO 6000 DO
+    FOR i := 0 TO 199 DO packed[i] := Draw(256) END;
+    packed[0] := packed[0] DIV 8 * 8 + 2 * (round MOD 3);
+    status := Decode(D.Deflate, 200, 2000, 200, 2000, written, used);
+    ASSERT((status = D.Done) OR (status = D.TooLarge) OR (status = D.Truncated) OR (status = D.Corrupt))
+  END
+END Noise;
+
+PROCEDURE main(): INTEGER;
+BEGIN Lengths.Test; Stored; Valid; Trailing; Invalid; Refusals; Farthest; Names; Encoding.Test; Splits; Damage; Noise
+RETURN 0 END main;
+END Main.

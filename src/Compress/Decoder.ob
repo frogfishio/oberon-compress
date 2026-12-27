@@ -1,0 +1,522 @@
+(*! Is the packed data in memory anyway? Then Gzip.Decompress is one call. Take this for data that arrives in pieces, for files larger
+    than memory, or for a program without a heap. *)
+(** Unpack gzip, zlib or raw DEFLATE piece by piece, in fixed memory and without a heap.
+
+    Call Open, then Step with your own arrays. NeedInput asks for more data, NeedOutput for room. Go on until Step returns Done. If the data
+    ends first, call Finish, which returns Done or says what is wrong. For GzipMembers only Finish returns Done, as another member
+    could follow. What Step has written is not verified before Done: do not act on it earlier.
+
+    A Bytes.Range is a part of an array: `start` is the index of its first byte, `count` the number of bytes. *)
+MODULE Compress.Decoder;
+IMPORT S := Compress.Status, T := Compress.Tables, Bytes, Math, K := Compress.Codes, C := Hash.CRC32, A := Hash.Adler32;
+
+CONST
+  (** Open: the stream is ready. *)
+  Ok* = S.Ok;
+  (** An unknown format, a negative limit, or a range outside its array. Nothing has changed. *)
+  InvalidRange* = S.InvalidRange;
+  (** The result would be larger than the limit, or a gzip name or comment is longer than MaxText. *)
+  TooLarge* = S.TooLarge;
+  (** Finish: the compressed data ends too early. *)
+  Truncated* = S.Truncated;
+  (** The data is damaged, or it has another format. *)
+  Corrupt* = S.Corrupt;
+  (** Another method of compression, a preset zlib dictionary, or reserved gzip flags. *)
+  Unsupported* = S.Unsupported;
+  (** The stream was never opened. *)
+  InvalidState* = S.InvalidState;
+  (** Step has used all of `input`. Offer more, or call Finish if there is none. *)
+  NeedInput* = S.NeedInput;
+  (** `room` is full. Empty it, and call Step again with the rest of `input`. *)
+  NeedOutput* = S.NeedOutput;
+  (** The stream is complete and verified. From Step, `input` starts at the first byte after it. *)
+  Done* = S.Done;
+
+  (* The formats are over 100, so that no status or small limit is taken for one. *)
+  (** Format: raw DEFLATE, without a checksum. *)
+  Deflate* = 101;
+  (** Format: zlib. *)
+  Zlib* = 102;
+  (** Format: exactly one gzip member. *)
+  Gzip* = 103;
+  (** Format: one or more gzip members in a row, up to the end of the data. Step never returns Done for it, so Finish has to say that
+      the data has ended. *)
+  GzipMembers* = 104;
+  (** The longest name or comment in a gzip header that is accepted, in bytes. *)
+  MaxText* = 65535;   (* LIMITS.md#text-in-a-gzip-header *)
+
+  Working = -1;
+  Literals = T.Literals; Distances = 32;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* States. A zeroed Decoder is not open. *)
+  Closed = 0; ZlibHeader = 1; GzipHeader = 2; ExtraSize = 3; Extra = 4; Name = 5; Comment = 6;
+  HeaderCheck = 7; Block = 8; StoredSize = 9; Stored = 10; Counts = 11; CodeLengths = 12;
+  Lengths = 13; Repeats = 14; Symbols = 15; LengthExtra = 16; Distance = 17; DistanceExtra = 18;
+  Copying = 19; Adler = 20; Checksum = 21; Size = 22; NextMember = 23; Finished = 24; Failed = 25;
+
+TYPE
+  (** One stream. Open it first. It can be used again with Open and needs no closing, and a copy goes on by itself. It takes about
+      40 KB, so a module variable suits it better than a small stack. *)
+  Decoder* = RECORD
+    format, limit, state, failure, errorAt: INTEGER;
+    consumed, produced, member: INTEGER;       (* bytes read, bytes written, bytes of this member *)
+    bits, held: INTEGER;                       (* unread bits, the next one lowest *)
+    final: BOOLEAN;
+    index, flags, left: INTEGER;               (* header position, gzip flags, bytes still to copy *)
+    literals, distances, total, symbol: INTEGER;
+    length, distance, extra: INTEGER;
+    lengths: ARRAY Literals + Distances OF BYTE;
+    main, far: T.Table; fixed: BOOLEAN;          (* fixed: the tables hold the fixed code *)
+    at: INTEGER; history: ARRAY K.Window OF BYTE;
+    crc, headerCRC: C.State; adler: A.State
+  END;
+
+PROCEDURE Begin(VAR d: Decoder);
+BEGIN
+  d.bits := 0; d.held := 0; d.member := 0; d.index := 0; d.flags := 0; d.final := FALSE;
+  C.Reset(d.crc); C.Reset(d.headerCRC); A.Reset(d.adler);
+  IF d.format = Deflate THEN d.state := Block
+  ELSIF d.format = Zlib THEN d.state := ZlibHeader
+  ELSE d.state := GzipHeader
+  END
+END Begin;
+
+(** Start a stream of the given format, such as Gzip, that may give at most `limit` bytes. InvalidRange if the format is unknown or the
+    limit negative; then `d` is unchanged. *)
+PROCEDURE Open*(VAR d: Decoder; format, limit: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (format < Deflate) OR (format > GzipMembers) OR (limit < 0) THEN status := InvalidRange
+  ELSE
+    d.format := format; d.limit := limit; d.consumed := 0; d.produced := 0; d.at := 0; d.fixed := FALSE;
+    d.failure := Ok; d.errorAt := -1;
+    Begin(d); status := Ok
+  END
+RETURN status
+END Open;
+
+(* Build it once for a run of fixed blocks, so that a flood of empty ones costs little. *)
+PROCEDURE UseFixed(VAR d: Decoder);
+VAR i: INTEGER;
+BEGIN
+  IF ~d.fixed THEN
+    FOR i := 0 TO 143 DO d.lengths[i] := 8 END;   (* LIMITS.md#fixed-by-the-standard *)
+    FOR i := 144 TO 255 DO d.lengths[i] := 9 END;   (* LIMITS.md#fixed-by-the-standard *)
+    FOR i := 256 TO 279 DO d.lengths[i] := 7 END;   (* LIMITS.md#fixed-by-the-standard *)
+    FOR i := 280 TO 287 DO d.lengths[i] := 8 END;   (* LIMITS.md#fixed-by-the-standard *)
+    FOR i := 0 TO Distances - 1 DO d.lengths[Literals + i] := 5 END;
+    ASSERT(T.Build(d.main, d.lengths, 0, Literals, T.Quick, FALSE)); ASSERT(T.Build(d.far, d.lengths, Literals, Distances, T.Near, TRUE));
+    d.fixed := TRUE
+  END
+END UseFixed;
+
+(** Unpack from `src[input]` into `dst[room]` until one of them runs out, and move both ranges past what was used. Set `room.start`
+    to 0 before the call, and afterwards it is the number of bytes written. `src` and `dst` must be two arrays, and `input` and
+    `room` two variables.
+
+    NeedInput, NeedOutput and Done say what comes next. InvalidRange and InvalidState change nothing. Any other status is a failure,
+    and every later call returns it until Open. *)
+PROCEDURE Step*(VAR d: Decoder; src: ARRAY OF BYTE; VAR input: Bytes.Range;
+                VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): INTEGER;
+VAR status, unchecked, value: INTEGER; from, to: Bytes.Range;
+
+  PROCEDURE Fail(why: INTEGER);
+  BEGIN status := why; d.failure := why; d.errorAt := d.consumed - 1; d.state := Failed
+  END Fail;
+
+  (* Read whole bytes until n bits are held. At most seven bits are ever left over, so no byte
+     after the end of the stream is read. *)
+  PROCEDURE Need(n: INTEGER): BOOLEAN;
+  BEGIN
+    WHILE (d.held < n) & (from.count > 0) DO
+      d.bits := d.bits + LSL(src[from.start], d.held); INC(d.held, 8);
+      INC(from.start); DEC(from.count); INC(d.consumed)
+    END;
+    IF d.held < n THEN status := NeedInput END
+  RETURN d.held >= n
+  END Need;
+
+  PROCEDURE Take(n: INTEGER): INTEGER;
+  VAR v: INTEGER;
+  BEGIN v := d.bits MOD LSL(1, n); d.bits := ASR(d.bits, n); DEC(d.held, n)
+  RETURN v
+  END Take;
+
+  PROCEDURE Align;
+  VAR skipped: INTEGER;
+  BEGIN skipped := Take(d.held MOD 8)
+  END Align;
+
+  PROCEDURE Emit(b: INTEGER): BOOLEAN;
+  VAR ok: BOOLEAN;
+  BEGIN
+    ok := FALSE;
+    IF d.produced = d.limit THEN Fail(TooLarge)
+    ELSIF to.count = 0 THEN status := NeedOutput
+    ELSE
+      dst[to.start] := b; INC(to.start); DEC(to.count);
+      INC(d.produced); INC(d.member); ok := TRUE
+    END
+  RETURN ok
+  END Emit;
+
+  (* n bytes were written to dst at once. *)
+  PROCEDURE Wrote(n: INTEGER);
+  BEGIN
+    INC(to.start, n); DEC(to.count, n); INC(d.produced, n); INC(d.member, n)
+  END Wrote;
+
+  (* Add the output of this call to the checksums. *)
+  PROCEDURE Check;
+  VAR ok: BOOLEAN;
+  BEGIN
+    ok := TRUE;
+    IF d.format = Zlib THEN ok := A.Update(d.adler, dst, unchecked, to.start - unchecked)
+    ELSIF d.format # Deflate THEN ok := C.Update(d.crc, dst, unchecked, to.start - unchecked)
+    END;
+    ASSERT(ok); unchecked := to.start
+  END Check;
+
+  PROCEDURE EndBlock;
+  BEGIN
+    IF ~d.final THEN d.state := Block
+    ELSE
+      Align; Check;
+      IF d.format = Deflate THEN d.state := Finished
+      ELSIF d.format = Zlib THEN d.state := Adler
+      ELSE d.state := Checksum
+      END
+    END
+  END EndBlock;
+
+  (* One gzip header byte, included in the header checksum. *)
+  PROCEDURE HeaderByte(VAR b: INTEGER): BOOLEAN;
+  VAR ok: BOOLEAN; one: ARRAY 1 OF BYTE;
+  BEGIN
+    ok := Need(8);   (* LIMITS.md#fixed-by-the-standard *)
+    IF ok THEN b := Take(8); one[0] := b; ASSERT(C.Update(d.headerCRC, one, 0, 1)) END
+  RETURN ok
+  END HeaderByte;
+
+  (* Go to the first optional gzip field after state that the flags announce. *)
+  PROCEDURE NextField(state: INTEGER);
+  BEGIN
+    d.index := 0;
+    IF (state < ExtraSize) & (2 IN BITS(d.flags)) THEN d.state := ExtraSize
+    ELSIF (state < Name) & (3 IN BITS(d.flags)) THEN d.state := Name
+    ELSIF (state < Comment) & (4 IN BITS(d.flags)) THEN d.state := Comment
+    ELSIF (state < HeaderCheck) & (1 IN BITS(d.flags)) THEN d.state := HeaderCheck
+    ELSE d.state := Block
+    END
+  END NextField;
+
+  PROCEDURE ReadGzipHeader;
+  VAR b: INTEGER;
+  BEGIN
+    IF HeaderByte(b) THEN
+      IF ((d.index = 0) & (b # 1FH)) OR ((d.index = 1) & (b # 8BH)) THEN Fail(Corrupt)
+      ELSIF ((d.index = 2) & (b # 8)) OR ((d.index = 3) & (b > 31)) THEN Fail(Unsupported)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE
+        IF d.index = 3 THEN d.flags := b END;
+        INC(d.index);
+        IF d.index = 10 THEN NextField(GzipHeader) END
+      END
+    END
+  END ReadGzipHeader;
+
+  PROCEDURE ReadExtraSize;
+  VAR b: INTEGER;
+  BEGIN
+    IF HeaderByte(b) THEN
+      IF d.index = 0 THEN d.left := b; d.index := 1
+      ELSE
+        INC(d.left, 256 * b);
+        IF d.left = 0 THEN NextField(Extra) ELSE d.state := Extra END
+      END
+    END
+  END ReadExtraSize;
+
+  PROCEDURE SkipExtra;
+  VAR b: INTEGER;
+  BEGIN
+    IF HeaderByte(b) THEN
+      DEC(d.left); IF d.left = 0 THEN NextField(Extra) END
+    END
+  END SkipExtra;
+
+  PROCEDURE SkipText;
+  VAR b: INTEGER;
+  BEGIN
+    IF HeaderByte(b) THEN
+      IF b = 0 THEN NextField(d.state)
+      ELSIF d.index = MaxText THEN Fail(TooLarge)
+      ELSE INC(d.index)
+      END
+    END
+  END SkipText;
+
+  PROCEDURE ReadZlibHeader;
+  VAR method, flags: INTEGER;
+  BEGIN
+    IF Need(16) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      method := Take(8); flags := Take(8);
+      IF ((256 * method + flags) MOD 31 # 0) THEN Fail(Corrupt)
+      ELSIF method MOD 16 # 8 THEN Fail(Unsupported)
+      ELSIF method DIV 16 > 7 THEN Fail(Corrupt)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSIF 5 IN BITS(flags) THEN Fail(Unsupported)   (* preset dictionary *)
+      ELSE d.state := Block
+      END
+    END
+  END ReadZlibHeader;
+
+  PROCEDURE ReadBlock;
+  VAR kind: INTEGER;
+  BEGIN
+    IF Need(3) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      d.final := Take(1) = 1; kind := Take(2);
+      IF kind = 0 THEN Align; d.state := StoredSize
+      ELSIF kind = 1 THEN UseFixed(d); d.state := Symbols
+      ELSIF kind = 2 THEN d.state := Counts
+      ELSE Fail(Corrupt)
+      END
+    END
+  END ReadBlock;
+
+  PROCEDURE ReadStoredSize;
+  VAR inverse: INTEGER;
+  BEGIN
+    IF Need(32) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      d.left := Take(16); inverse := Take(16);
+      IF d.left + inverse # 65535 THEN Fail(Corrupt) ELSE d.state := Stored END
+    END
+  END ReadStoredSize;
+
+  PROCEDURE CopyStored;
+  VAR b, n: INTEGER;
+  BEGIN
+    n := Math.Min(Math.Min(d.left, d.limit - d.produced), Math.Min(from.count, to.count));
+    IF d.left = 0 THEN EndBlock
+    ELSIF (n > 0) & (d.held = 0) THEN
+      ASSERT(Bytes.Copy(src, from.start, n, dst, to.start)); Wrote(n);
+      INC(from.start, n); DEC(from.count, n); INC(d.consumed, n); DEC(d.left, n)
+    ELSIF Need(8) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      IF Emit(d.bits MOD 256) THEN b := Take(8); DEC(d.left) END
+    END
+  END CopyStored;
+
+  PROCEDURE ReadCounts;
+  VAR i: INTEGER;
+  BEGIN
+    IF Need(14) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      d.literals := Take(5) + 257; d.distances := Take(5) + 1; d.total := Take(4) + 4;
+      IF (d.literals > 286) OR (d.distances > 30) THEN Fail(Corrupt)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE
+        FOR i := 0 TO LEN(K.Order) - 1 DO d.lengths[i] := 0 END;
+        d.fixed := FALSE; d.index := 0; d.state := CodeLengths
+      END
+    END
+  END ReadCounts;
+
+  PROCEDURE ReadCodeLengths;
+  BEGIN
+    IF d.index < d.total THEN
+      IF Need(3) THEN d.lengths[K.Order[d.index]] := Take(3); INC(d.index) END   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF ~T.Build(d.main, d.lengths, 0, LEN(K.Order), T.Few, FALSE) OR ~d.main.full THEN Fail(Corrupt)
+    ELSE d.total := d.literals + d.distances; d.index := 0; d.state := Lengths
+    END
+  END ReadCodeLengths;
+
+  (* Read one code of t and give its meaning. Never read further than its last byte. *)
+  PROCEDURE Symbol(t: T.Table; VAR meaning: INTEGER): BOOLEAN;
+  VAR m, skipped: INTEGER; found: BOOLEAN;
+  BEGIN
+    REPEAT
+      m := t.quick[ORD(BITS(d.bits) * t.mask)]; IF m = T.Long THEN m := T.Search(t, d.bits, d.held) END;
+      found := (m # T.Long) & (m MOD 16 <= d.held)   (* LIMITS.md#steps-of-the-decoder *)
+    UNTIL found OR ~Need(d.held + 1);
+    IF found THEN
+      skipped := Take(m MOD 16);
+      IF (m >= T.Wrong) & (m < T.Base) THEN Fail(Corrupt); found := FALSE ELSE meaning := m END
+    END
+  RETURN found
+  END Symbol;
+
+  PROCEDURE ReadLengths;
+  VAR m: INTEGER;
+  BEGIN
+    IF d.index = d.total THEN
+      IF (d.lengths[K.EndOfBlock] = 0)
+         OR ~T.Build(d.main, d.lengths, 0, d.literals, T.Quick, FALSE)
+         OR ~T.Build(d.far, d.lengths, d.literals, d.distances, T.Near, TRUE) THEN Fail(Corrupt)
+      ELSE d.state := Symbols
+      END
+    ELSIF Symbol(d.main, m) THEN
+      d.symbol := m DIV 16;
+      IF d.symbol < 16 THEN d.lengths[d.index] := d.symbol; INC(d.index)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE d.state := Repeats
+      END
+    END
+  END ReadLengths;
+
+  PROCEDURE ReadRepeats;
+  VAR count, value, i, extra, least: INTEGER;
+  BEGIN
+    IF d.symbol = 16 THEN extra := 2; least := 3   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF d.symbol = 17 THEN extra := 3; least := 3   (* LIMITS.md#fixed-by-the-standard *)
+    ELSE extra := 7; least := 11   (* LIMITS.md#fixed-by-the-standard *)
+    END;
+    IF Need(extra) THEN
+      count := least + Take(extra); value := 0;
+      IF (count > d.total - d.index) OR ((d.symbol = 16) & (d.index = 0)) THEN Fail(Corrupt)
+      ELSE
+        IF d.symbol = 16 THEN value := d.lengths[d.index - 1] END;
+        FOR i := 1 TO count DO d.lengths[d.index] := value; INC(d.index) END;
+        d.state := Lengths
+      END
+    END
+  END ReadRepeats;
+
+  (* As many symbols as Run can do. FALSE if there were none. *)
+  PROCEDURE RunAhead(): BOOLEAN;
+  VAR input, end, back: INTEGER;
+  BEGIN
+    input := from.start; end := to.start;
+    T.Run(d.main, d.far, d.history, src, dst, d.at, room.start, d.member - to.start, from.start + from.count,
+        to.start + Math.Min(to.count, d.limit - d.produced), input, end, d.bits, d.held);
+    back := Math.Min(d.held DIV 8, input - from.start);     (* whole bytes that were read too early *)
+    DEC(input, back); DEC(d.held, 8 * back); d.bits := d.bits MOD LSL(1, d.held);
+    DEC(from.count, input - from.start); INC(d.consumed, input - from.start); from.start := input;
+    back := end - to.start; Wrote(back)
+  RETURN back > 0
+  END RunAhead;
+
+  (* A literal waits in d.symbol until there is room for it. *)
+  PROCEDURE ReadSymbol;
+  VAR m: INTEGER;
+  BEGIN
+    IF ~RunAhead() & Symbol(d.main, m) THEN
+      IF m < T.Special THEN d.symbol := m DIV 16; d.length := 1; d.distance := 0; d.state := Copying
+      ELSIF m < T.Base THEN EndBlock
+      ELSE d.length := m DIV T.Base; d.extra := m DIV 16 MOD 16; d.state := LengthExtra
+      END
+    END
+  END ReadSymbol;
+
+  PROCEDURE ReadLengthExtra;
+  BEGIN IF Need(d.extra) THEN INC(d.length, Take(d.extra)); d.state := Distance END
+  END ReadLengthExtra;
+
+  PROCEDURE ReadDistance;
+  VAR m: INTEGER;
+  BEGIN
+    IF Symbol(d.far, m) THEN d.distance := m DIV T.Base; d.extra := m DIV 16 MOD 16; d.state := DistanceExtra END
+  END ReadDistance;
+
+  PROCEDURE ReadDistanceExtra;
+  BEGIN
+    IF Need(d.extra) THEN
+      INC(d.distance, Take(d.extra));
+      IF d.distance > d.member THEN Fail(Corrupt) ELSE d.state := Copying END
+    END
+  END ReadDistanceExtra;
+
+  (* Emit moves d.at with each byte, so a copy may overlap its own output. *)
+  PROCEDURE CopyOne;
+  VAR b, back: INTEGER;
+  BEGIN
+    IF d.length = 0 THEN d.state := Symbols
+    ELSE
+      IF d.distance = 0 THEN b := d.symbol
+      ELSE
+        back := to.start - room.start - d.distance;      (* from where this call began to write *)
+        IF back >= 0 THEN b := dst[room.start + back] ELSE b := d.history[(d.at + back) MOD K.Window] END
+      END;
+      IF Emit(b) THEN DEC(d.length) END
+    END
+  END CopyOne;
+
+  PROCEDURE ReadAdler;
+  VAR a, b, c, e: INTEGER;
+  BEGIN
+    IF Need(32) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      a := Take(8); b := Take(8); c := Take(8); e := Take(8);   (* most significant byte first *)
+      IF ((a * 256 + b) * 256 + c) * 256 + e # A.Value(d.adler) THEN Fail(Corrupt)
+      ELSE d.state := Finished
+      END
+    END
+  END ReadAdler;
+
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count)
+     OR ~Bytes.ValidRange(LEN(dst), room.start, room.count) THEN status := InvalidRange
+  ELSIF d.state = Closed THEN status := InvalidState
+  ELSE
+    from := input; to := room; unchecked := to.start; status := Working;
+    WHILE status = Working DO
+      CASE d.state OF
+        ZlibHeader: ReadZlibHeader
+      | GzipHeader: ReadGzipHeader
+      | ExtraSize: ReadExtraSize
+      | Extra: SkipExtra
+      | Name, Comment: SkipText
+      | HeaderCheck:
+          IF Need(16) THEN   (* LIMITS.md#fixed-by-the-standard *)
+            IF Take(16) # C.Value(d.headerCRC) MOD 65536 THEN Fail(Corrupt) ELSE d.state := Block END
+          END
+      | Block: ReadBlock
+      | StoredSize: ReadStoredSize
+      | Stored: CopyStored
+      | Counts: ReadCounts
+      | CodeLengths: ReadCodeLengths
+      | Lengths: ReadLengths
+      | Repeats: ReadRepeats
+      | Symbols: ReadSymbol
+      | LengthExtra: ReadLengthExtra
+      | Distance: ReadDistance
+      | DistanceExtra: ReadDistanceExtra
+      | Copying: CopyOne
+      | Adler: ReadAdler
+      | Checksum:
+          IF Need(32) THEN   (* LIMITS.md#fixed-by-the-standard *)
+            IF Take(32) # C.Value(d.crc) THEN Fail(Corrupt) ELSE d.state := Size END
+          END
+      | Size:
+          IF Need(32) THEN   (* LIMITS.md#fixed-by-the-standard *)
+            IF Take(32) # d.member MOD 100000000H THEN Fail(Corrupt)
+            ELSIF d.format = GzipMembers THEN d.state := NextMember
+            ELSE d.state := Finished
+            END
+          END
+      | NextMember: IF from.count > 0 THEN Begin(d) ELSE status := NeedInput END
+      | Finished: status := Done
+      | Failed: status := d.failure
+      END
+    END;
+    Check; T.Keep(d.history, d.at, dst, room.start, to.start - room.start); input := from; room := to
+  END
+RETURN status
+END Step;
+
+(** Say that there is no more data. Done: the whole stream was read and verified. Truncated: the end is missing. After a failure it
+    returns that failure. *)
+PROCEDURE Finish*(VAR d: Decoder): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF d.state = Closed THEN status := InvalidState
+  ELSIF d.state = Failed THEN status := d.failure
+  ELSIF (d.state = Finished) OR (d.state = NextMember) THEN d.state := Finished; status := Done
+  ELSE
+    status := Truncated; d.failure := status; d.errorAt := d.consumed; d.state := Failed
+  END
+RETURN status
+END Finish;
+
+(** The place of a failure, counted from 0 over all data so far. For Truncated it is the first byte that is missing, so the number of
+    bytes read. For every other failure it is the last byte that was read. If nothing has failed it is -1. *)
+PROCEDURE ErrorAt*(d: Decoder): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF d.state = Failed THEN at := d.errorAt ELSE at := -1 END
+RETURN at
+END ErrorAt;
+END Compress.Decoder.

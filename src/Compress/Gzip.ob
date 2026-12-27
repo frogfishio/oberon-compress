@@ -1,0 +1,26 @@
+(** gzip, the format of .gz files (RFC 1952), for whole values of type BYTES. A CRC-32 finds accidental damage. *)
+MODULE Compress.Gzip;
+IMPORT W := Compress.Whole, D := Compress.Decoder;
+
+(** Unpack `packed`, which has to be exactly one gzip member. The result may have at most `limit` bytes; otherwise it is TooLarge. A
+    few kilobytes can unpack to gigabytes, so choose the most that you are willing to hold.
+
+    The result is a status of Compress. `data` is set only after Ok, when everything was read and the checksum agrees. *)
+PROCEDURE Decompress*(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+RETURN W.Unpack(D.Gzip, packed, limit, data)
+END Decompress;
+
+(*! Did Decompress return TrailingData for a good .gz file? Then the file was made by appending several. This reads it. *)
+(** Unpack one or more gzip members in a row, as in a file made by appending gzip files, and join their contents. `limit` covers all
+    of them together. Otherwise it is like Decompress. *)
+PROCEDURE DecompressAll*(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+RETURN W.Unpack(D.GzipMembers, packed, limit, data)
+END DecompressAll;
+
+(** Pack `data` as one gzip member, without a name and a time. No input is refused, so there is no status. Within one version equal
+    input gives equal output. If memory runs out, the program stops, as everywhere in Oberon. The result is about as large as that of
+    zlib at its usual level. Data that cannot be compressed grows only by a few bytes for each 32 KiB. *)
+PROCEDURE Compress*(data: BYTES): BYTES;
+RETURN W.Pack(D.Gzip, data)
+END Compress;
+END Compress.Gzip.

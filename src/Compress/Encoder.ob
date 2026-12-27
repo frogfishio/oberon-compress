@@ -1,0 +1,385 @@
+(*! Is all of the data in memory anyway? Then Gzip.Compress is one call. Take this for data that arrives in pieces, for files larger
+    than memory, or for a program without a heap. *)
+(** Pack data piece by piece as gzip, zlib or raw DEFLATE, in fixed memory and without a heap.
+
+    Call Open, then Step with your own arrays while there is data, then Finish until it returns Done. NeedInput asks for more data,
+    NeedOutput for room.
+
+    A Bytes.Range is a part of an array: `start` is the index of its first byte, `count` the number of bytes. *)
+MODULE Compress.Encoder;
+IMPORT S := Compress.Status, Bytes, Math, K := Compress.Codes, H := Compress.Huffman, C := Hash.CRC32, A := Hash.Adler32;
+CONST
+  (** Open: the stream is ready. *)
+  Ok* = S.Ok;
+  (** An unknown format, or a range outside its array. Nothing has changed. *)
+  InvalidRange* = S.InvalidRange;
+  (** The stream was never opened, or for Step, Finish was called already. Nothing has changed. *)
+  InvalidState* = S.InvalidState;
+  (** Step has used all of `input`. Offer more, or call Finish if there is none. *)
+  NeedInput* = S.NeedInput;
+  (** `room` is full. Empty it and call again: Step with the rest of `input`, or Finish. *)
+  NeedOutput* = S.NeedOutput;
+  (** Finish: everything is written, and the stream is complete. *)
+  Done* = S.Done;
+
+  (* The formats are over 100, so that no status or small limit is taken for one. *)
+  (** Format: raw DEFLATE, without a checksum. *)
+  Deflate* = 101;
+  (** Format: zlib. *)
+  Zlib* = 102;
+  (** Format: one gzip member, without a name and a time. *)
+  Gzip* = 103;
+
+  BlockSize = K.Window; Buffer = K.Window + BlockSize;
+  (* Places are kept in chains, one for each hash of three bytes, and the newest Tries of a chain are looked at. From Good bytes on, no
+     longer match is looked for at the next byte. A match of three bytes takes more bits than three literals if it is farther back than
+     Near. Golden is 2^32 divided by the golden ratio: multiplied by it, the three bytes spread over all bits, and the upper ones are
+     the hash. *)
+  Hashes = 16384; Golden = 2654435761; Tries = 32; Good = 32; Near = 4096;   (* LIMITS.md#search-for-repeats *)
+  (* What is written at once: one block, at most a stored one, and the framing. *)
+  PackedSize = BlockSize + 64;
+  Closed = 0; Running = 1; Ending = 2; Finished = 3;
+
+TYPE
+  (** One stream. Open it first. It can be used again with Open and needs no closing, and a copy goes on by itself. It takes about
+      340 KB, so a module variable suits it better than a small stack. *)
+  Encoder* = RECORD
+    format, state: INTEGER;
+    history, fill: INTEGER;                  (* data[0 .. history) is encoded, data[history .. fill) waits *)
+    data: ARRAY Buffer OF BYTE;
+    head: ARRAY Hashes OF UINT32;            (* newest position + 1 for each hash, 0 for none *)
+    older: ARRAY K.Window OF UINT32;         (* the position + 1 before it, by position MOD Window *)
+    plan: ARRAY BlockSize OF BYTE;           (* the literals and matches of the block, as Plan leaves them *)
+    main, far: H.Code;                       (* its codes *)
+    packed: ARRAY PackedSize OF BYTE;
+    ready, sent: INTEGER;                    (* packed[sent .. ready) waits for room *)
+    bits, held: INTEGER;                     (* bits not yet in packed, the first one lowest *)
+    size: INTEGER; crc: C.State; adler: A.State
+  END;
+  (* A dynamic block before its data: how many lengths there are of each kind, and what is sent for them, symbols with their extra bits. *)
+  Description = RECORD
+    literals, distances, orders, used, bits: INTEGER;
+    code: H.Code; items: ARRAY K.LastLength + K.LastDistance + 2 OF INT32
+  END;
+
+(* Up to 32 bits. Fewer than 32 of them stay in e.bits, until Align. *)
+PROCEDURE PutBits(VAR e: Encoder; value, n: INTEGER);
+BEGIN
+  INC(e.bits, LSL(value, e.held)); INC(e.held, n);
+  IF e.held >= 32 THEN   (* LIMITS.md#bits-at-once *)
+    e.packed[e.ready] := e.bits MOD 256; e.packed[e.ready + 1] := ASR(e.bits, 8) MOD 256; e.packed[e.ready + 2] := ASR(e.bits, 16) MOD 256;
+    e.packed[e.ready + 3] := ASR(e.bits, 24) MOD 256; INC(e.ready, 4); e.bits := ASR(e.bits, 32); DEC(e.held, 32)
+  END
+END PutBits;
+
+(* Fill the last byte with zeros, and write all that is held. *)
+PROCEDURE Align(VAR e: Encoder);
+BEGIN
+  WHILE e.held > 0 DO e.packed[e.ready] := e.bits MOD 256; INC(e.ready); e.bits := ASR(e.bits, 8); DEC(e.held, 8) END;
+  e.held := 0
+END Align;
+
+(* Put the place `at` into its chain. The result is the place before it there, or -1. No place is entered twice. *)
+PROCEDURE Enter(VAR e: Encoder; at: INTEGER): INTEGER;
+VAR h, before: INTEGER;
+BEGIN
+  h := (e.data[at] * 65536 + e.data[at + 1] * 256 + e.data[at + 2]) * Golden MOD 100000000H DIV (100000000H DIV Hashes);
+  before := e.head[h]; e.older[at MOD K.Window] := before; e.head[h] := at + 1
+RETURN before - 1
+END Enter;
+
+(* Look from `candidate` back through its chain for a match with data[at ..] that is longer than `length`. *)
+PROCEDURE Search(e: Encoder; candidate, at: INTEGER; VAR length, distance: INTEGER);
+VAR oldest, most, tries, n, best, wanted, last: INTEGER;
+BEGIN
+  best := length; most := Math.Min(e.fill - at, K.MaxMatch); oldest := Math.Max(at - K.Window, 0);
+  IF (best < most) & (candidate >= oldest) THEN
+    (* A longer match has both of these bytes, so most candidates need no comparison from their beginning. *)
+    wanted := e.data[at + best]; last := e.data[at + best - 1]; tries := Tries;
+    REPEAT
+      IF (e.data[candidate + best] = wanted) & (e.data[candidate + best - 1] = last) THEN
+        n := 0;
+        WHILE (n < most) & (e.data[candidate + n] = e.data[at + n]) DO INC(n) END;
+        IF (n > best) & ((n > K.MinMatch) OR (at - candidate <= Near)) THEN
+          best := n; distance := at - candidate;
+          IF n < most THEN wanted := e.data[at + n]; last := e.data[at + n - 1] END
+        END
+      END;
+      candidate := e.older[candidate MOD K.Window] - 1; DEC(tries)
+    UNTIL (candidate < oldest) OR (tries = 0) OR (best = most);
+    length := best
+  END
+END Search;
+
+(* Divide data[history .. fill) into literals and matches, and count the symbols that they take. A match waits for one byte: if a longer
+   one begins there, it gives way to it. plan has three bytes for a match, where it begins, and 0 for a literal. The result is the number
+   of extra bits. *)
+PROCEDURE Plan(VAR e: Encoder): INTEGER;
+VAR at, to, length, distance, later, farther, candidate, extra, i, s: INTEGER;
+BEGIN
+  FOR i := 0 TO H.Symbols - 1 DO e.main.count[i] := 0; e.far.count[i] := 0 END;
+  extra := 0; at := e.history; length := 0; distance := 0;   (* length > 0: a match at at - 1 waits *)
+  WHILE at < e.fill DO
+    later := Math.Max(length, K.MinMatch - 1); farther := 0;
+    IF at + K.MinMatch <= e.fill THEN
+      candidate := Enter(e, at);
+      IF (candidate >= 0) & (length < Good) THEN Search(e, candidate, at, later, farther) END
+    END;
+    IF (length > 0) & (farther = 0) THEN
+      s := K.LengthSymbol(length); INC(e.main.count[s]); INC(extra, K.LengthBits(s));
+      s := K.DistanceSymbol(distance); INC(e.far.count[s]); INC(extra, K.DistanceBits(s));
+      i := at - 1 - e.history;
+      e.plan[i] := 128 + (distance - 1) DIV 256; e.plan[i + 1] := (distance - 1) MOD 256; e.plan[i + 2] := length - K.MinMatch;
+      to := at - 1 + length; INC(at); length := 0;
+      WHILE at < to DO IF at + K.MinMatch <= e.fill THEN candidate := Enter(e, at) END; INC(at) END
+    ELSE
+      IF length > 0 THEN INC(e.main.count[e.data[at - 1]]); e.plan[at - 1 - e.history] := 0 END;
+      IF farther > 0 THEN length := later; distance := farther
+      ELSE length := 0; INC(e.main.count[e.data[at]]); e.plan[at - e.history] := 0
+      END;
+      INC(at)
+    END
+  END;
+  INC(e.main.count[K.EndOfBlock])
+RETURN extra
+END Plan;
+
+(* The fixed code of RFC 1951, section 3.2.6. *)
+PROCEDURE FixedLength(symbol: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF symbol < 144 THEN n := 8 ELSIF symbol < 256 THEN n := 9 ELSIF symbol < 280 THEN n := 7 ELSE n := 8 END
+RETURN n
+END FixedLength;
+
+PROCEDURE UseFixed(VAR e: Encoder);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO H.Symbols - 1 DO e.main.length[i] := FixedLength(i) END; H.Number(e.main, H.Symbols);
+  FOR i := 0 TO K.LastDistance DO e.far.length[i] := 5 END; H.Number(e.far, K.LastDistance + 1)
+END UseFixed;
+
+(* The bits of all symbols that were counted, each with its length in the code, or with `fixed` in the fixed one. *)
+PROCEDURE Cost(c: H.Code; n: INTEGER): INTEGER;
+VAR i, bits: INTEGER;
+BEGIN bits := 0; FOR i := 0 TO n - 1 DO INC(bits, c.count[i] * c.length[i]) END
+RETURN bits
+END Cost;
+
+PROCEDURE FixedCost(main, far: H.Code): INTEGER;
+VAR i, bits: INTEGER;
+BEGIN
+  bits := 0;
+  FOR i := 0 TO K.LastLength DO INC(bits, main.count[i] * FixedLength(i)) END;
+  FOR i := 0 TO K.LastDistance DO INC(bits, far.count[i] * 5) END
+RETURN bits
+END FixedCost;
+
+(* Make the codes of a dynamic block and its description: RFC 1951, section 3.2.7. *)
+PROCEDURE Describe(VAR e: Encoder; VAR t: Description);
+VAR i, n, same, value, run: INTEGER; all: ARRAY K.LastLength + K.LastDistance + 2 OF BYTE;
+
+  PROCEDURE Add(symbol, extra: INTEGER);
+  BEGIN INC(t.code.count[symbol]); t.items[t.used] := symbol + 32 * extra; INC(t.used)
+  END Add;
+
+BEGIN
+  H.Build(e.main, K.LastLength + 1, H.MaxBits); H.Build(e.far, K.LastDistance + 1, H.MaxBits);
+  t.literals := K.LastLength + 1; WHILE e.main.length[t.literals - 1] = 0 DO DEC(t.literals) END;
+  t.distances := K.LastDistance + 1; WHILE e.far.length[t.distances - 1] = 0 DO DEC(t.distances) END;
+  FOR i := 0 TO t.literals - 1 DO all[i] := e.main.length[i] END;
+  FOR i := 0 TO t.distances - 1 DO all[t.literals + i] := e.far.length[i] END;
+  n := t.literals + t.distances; i := 0; t.used := 0;
+  FOR value := 0 TO LEN(K.Order) - 1 DO t.code.count[value] := 0 END;
+  WHILE i < n DO
+    value := all[i]; same := 1; WHILE (i + same < n) & (all[i + same] = value) DO INC(same) END;
+    INC(i, same);
+    IF value > 0 THEN Add(value, 0); DEC(same) END;
+    WHILE same >= 3 DO   (* LIMITS.md#fixed-by-the-standard *)
+      IF value > 0 THEN run := Math.Min(same, 6); Add(16, run - 3)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSIF same < 11 THEN run := same; Add(17, run - 3)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE run := Math.Min(same, 138); Add(18, run - 11)   (* LIMITS.md#fixed-by-the-standard *)
+      END;
+      DEC(same, run)
+    END;
+    WHILE same > 0 DO Add(value, 0); DEC(same) END
+  END;
+  H.Build(t.code, LEN(K.Order), 7);   (* LIMITS.md#fixed-by-the-standard *)
+  t.orders := LEN(K.Order); WHILE t.code.length[K.Order[t.orders - 1]] = 0 DO DEC(t.orders) END;
+  t.bits := 14 + 3 * t.orders + Cost(t.code, LEN(K.Order))   (* LIMITS.md#fixed-by-the-standard *)
+            + 2 * t.code.count[16] + 3 * t.code.count[17] + 7 * t.code.count[18]   (* LIMITS.md#fixed-by-the-standard *)
+END Describe;
+
+PROCEDURE PutDescription(VAR e: Encoder; t: Description);
+VAR i, s: INTEGER;
+BEGIN
+  PutBits(e, t.literals - 257, 5); PutBits(e, t.distances - 1, 5); PutBits(e, t.orders - 4, 4);   (* LIMITS.md#fixed-by-the-standard *)
+  FOR i := 0 TO t.orders - 1 DO PutBits(e, t.code.length[K.Order[i]], 3) END;
+  FOR i := 0 TO t.used - 1 DO
+    s := t.items[i] MOD 32; PutBits(e, t.code.bits[s], t.code.length[s]);
+    IF s = 16 THEN PutBits(e, t.items[i] DIV 32, 2)   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF s = 17 THEN PutBits(e, t.items[i] DIV 32, 3)   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF s = 18 THEN PutBits(e, t.items[i] DIV 32, 7)   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  END
+END PutDescription;
+
+(* Write the literals and matches of `plan`. *)
+PROCEDURE PutSymbols(VAR e: Encoder);
+VAR i, n, s, length, distance: INTEGER;
+BEGIN
+  i := 0; n := e.fill - e.history;
+  WHILE i < n DO
+    IF e.plan[i] = 0 THEN s := e.data[e.history + i]; PutBits(e, e.main.bits[s], e.main.length[s]); INC(i)
+    ELSE
+      length := e.plan[i + 2] + K.MinMatch; distance := (e.plan[i] - 128) * 256 + e.plan[i + 1] + 1;
+      s := K.LengthSymbol(length); PutBits(e, e.main.bits[s] + LSL(length - K.LengthBase(s), e.main.length[s]), e.main.length[s] + K.LengthBits(s));
+      s := K.DistanceSymbol(distance);
+      PutBits(e, e.far.bits[s] + LSL(distance - K.DistanceBase(s), e.far.length[s]), e.far.length[s] + K.DistanceBits(s));
+      INC(i, length)
+    END
+  END;
+  PutBits(e, e.main.bits[K.EndOfBlock], e.main.length[K.EndOfBlock])
+END PutSymbols;
+
+PROCEDURE PutStored(VAR e: Encoder);
+VAR n: INTEGER;
+BEGIN
+  n := e.fill - e.history;
+  Align(e); PutBits(e, n, 16); PutBits(e, 65535 - n, 16);
+  ASSERT(Bytes.Copy(e.data, e.history, n, e.packed, e.ready)); INC(e.ready, n)
+END PutStored;
+
+(* Drop the oldest block, and move the positions in the hash chains with the data. *)
+PROCEDURE Slide(VAR e: Encoder);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO K.Window - 1 DO
+    e.data[i] := e.data[i + BlockSize];
+    e.older[i] := Math.Max(e.older[i] - BlockSize, 0)
+  END;
+  FOR i := 0 TO Hashes - 1 DO
+    e.head[i] := Math.Max(e.head[i] - BlockSize, 0)
+  END;
+  DEC(e.fill, BlockSize)
+END Slide;
+
+(* Write the waiting input as one block, of the kind that takes the fewest bits. packed must be drained. *)
+PROCEDURE PutBlock(VAR e: Encoder; final: INTEGER);
+VAR extra, stored, fixed, dynamic: INTEGER; t: Description;
+BEGIN
+  (* A stored block has padding to a whole byte, two 16-bit sizes and the data. With the 3 bits of the header that is at most 42 bits
+     more than the data, which bounds the growth. *)
+  stored := (5 - e.held) MOD 8 + 32 + 8 * (e.fill - e.history);   (* LIMITS.md#fixed-by-the-standard *)
+  extra := Plan(e);
+  fixed := extra + FixedCost(e.main, e.far);
+  Describe(e, t); dynamic := extra + t.bits + Cost(e.main, K.LastLength + 1) + Cost(e.far, K.LastDistance + 1);
+  PutBits(e, final, 1);
+  IF (stored < fixed) & (stored < dynamic) THEN PutBits(e, 0, 2); PutStored(e)
+  ELSIF fixed <= dynamic THEN PutBits(e, 1, 2); UseFixed(e); PutSymbols(e)
+  ELSE PutBits(e, 2, 2); PutDescription(e, t); PutSymbols(e)
+  END;
+  IF e.fill = Buffer THEN Slide(e) END;
+  e.history := e.fill
+END PutBlock;
+
+(** Start a stream of the given format. InvalidRange if the format is unknown; then `e` is unchanged. *)
+PROCEDURE Open*(VAR e: Encoder; format: INTEGER): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  IF (format < Deflate) OR (format > Gzip) THEN status := InvalidRange
+  ELSE
+    e.format := format; e.state := Running; e.history := 0; e.fill := 0;
+    e.ready := 0; e.sent := 0; e.bits := 0; e.held := 0; e.size := 0;
+    C.Reset(e.crc); A.Reset(e.adler);
+    FOR i := 0 TO Hashes - 1 DO e.head[i] := 0 END;
+    IF format = Zlib THEN PutBits(e, 78H, 8); PutBits(e, 01H, 8)
+    ELSIF format = Gzip THEN
+      (* No name and no time, so equal input gives equal output. System 255 means unknown. *)
+      PutBits(e, 1FH, 8); PutBits(e, 8BH, 8); PutBits(e, 8, 8);
+      FOR i := 1 TO 6 DO PutBits(e, 0, 8) END;   (* LIMITS.md#fixed-by-the-standard *)
+      PutBits(e, 255, 8)
+    END;
+    status := Ok
+  END
+RETURN status
+END Open;
+
+(* Move packed bytes out. FALSE means that some are left for lack of room. *)
+PROCEDURE Drain(VAR e: Encoder; VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): BOOLEAN;
+VAR n: INTEGER; drained: BOOLEAN;
+BEGIN
+  n := e.ready - e.sent;
+  IF n > room.count THEN n := room.count END;
+  ASSERT(Bytes.Copy(e.packed, e.sent, n, dst, room.start));
+  INC(e.sent, n); INC(room.start, n); DEC(room.count, n);
+  drained := e.sent = e.ready;
+  IF drained THEN e.sent := 0; e.ready := 0 END
+RETURN drained
+END Drain;
+
+(** Pack from `src[input]` into `dst[room]` until one of them runs out, and move both ranges past what was used. Set `room.start` to 0
+    before the call, and afterwards it is the number of bytes written. `src` and `dst` must be two arrays, and `input` and `room` two
+    variables. Packed bytes can come later than the data that they stand for.
+
+    The result is NeedInput or NeedOutput, or InvalidRange or InvalidState, which change nothing. *)
+PROCEDURE Step*(VAR e: Encoder; src: ARRAY OF BYTE; VAR input: Bytes.Range;
+                VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): INTEGER;
+VAR status, n: INTEGER; from, to: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count)
+     OR ~Bytes.ValidRange(LEN(dst), room.start, room.count) THEN status := InvalidRange
+  ELSIF e.state # Running THEN status := InvalidState
+  ELSE
+    from := input; to := room; status := Ok;
+    WHILE status = Ok DO
+      IF ~Drain(e, dst, to) THEN status := NeedOutput
+      ELSIF from.count = 0 THEN status := NeedInput
+      ELSIF e.fill - e.history = BlockSize THEN PutBlock(e, 0)
+      ELSE
+        n := BlockSize - (e.fill - e.history);
+        IF n > from.count THEN n := from.count END;
+        ok := TRUE;
+        IF e.format = Zlib THEN ok := A.Update(e.adler, src, from.start, n)
+        ELSIF e.format = Gzip THEN ok := C.Update(e.crc, src, from.start, n)
+        END;
+        ASSERT(ok & Bytes.Copy(src, from.start, n, e.data, e.fill));
+        INC(e.fill, n); INC(e.size, n); INC(from.start, n); DEC(from.count, n)
+      END
+    END;
+    input := from; room := to
+  END
+RETURN status
+END Step;
+
+PROCEDURE PutTrailer(VAR e: Encoder);
+VAR sum: INTEGER;
+BEGIN
+  Align(e);
+  IF e.format = Zlib THEN
+    sum := A.Value(e.adler);   (* most significant byte first *)
+    PutBits(e, ASR(sum, 24), 8); PutBits(e, ASR(sum, 16) MOD 256, 8);
+    PutBits(e, ASR(sum, 8) MOD 256, 8); PutBits(e, sum MOD 256, 8)
+  ELSIF e.format = Gzip THEN
+    PutBits(e, C.Value(e.crc), 32); PutBits(e, e.size MOD 100000000H, 32)
+  END
+END PutTrailer;
+
+(** Say that there is no more data, and write the rest of the stream to `dst[room]`. NeedOutput: empty `room` and call Finish again.
+    Done: the stream is complete. *)
+PROCEDURE Finish*(VAR e: Encoder; VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): INTEGER;
+VAR status: INTEGER; to: Bytes.Range;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(dst), room.start, room.count) THEN status := InvalidRange
+  ELSIF e.state = Closed THEN status := InvalidState
+  ELSE
+    to := room; status := NeedOutput;
+    IF Drain(e, dst, to) THEN
+      IF e.state = Running THEN PutBlock(e, 1); PutTrailer(e); e.state := Ending END;
+      IF Drain(e, dst, to) THEN e.state := Finished; status := Done END
+    END;
+    room := to
+  END
+RETURN status
+END Finish;
+END Compress.Encoder.

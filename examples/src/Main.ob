@@ -1,0 +1,20 @@
+MODULE Main;
+(* Compress a text, then decompress it again without trusting its size. *)
+IMPORT Compress, Compress.Gzip, IO, IO.Console, Text;
+
+CONST Limit = 1000000;   (* the most bytes we accept, however small the input is *)
+
+PROCEDURE main(): INTEGER;
+VAR data, packed, back: BYTES; status: INTEGER;
+BEGIN
+  data := Text.Encode("so much depends upon a red wheel, a red wheel, a red wheel");
+  packed := Gzip.Compress(data);
+  status := Gzip.Decompress(packed, Limit, back);
+  ASSERT(Console.PrintLine(Compress.Describe(status)) = IO.Ok);
+  ASSERT((status = Compress.Ok) & (back = data) & (LEN(packed) < LEN(data)));
+
+  (* A limit that is too small is refused, and back keeps its value. *)
+  status := Gzip.Decompress(packed, 10, back);
+  ASSERT((status = Compress.TooLarge) & (back = data))
+RETURN 0 END main;
+END Main.

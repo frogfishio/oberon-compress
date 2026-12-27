@@ -1,0 +1,211 @@
+MODULE Streams;
+(* Seeded data of several kinds, and seeded streams in every form that RFC 1951, 1950 and 1952 allow:
+   blocks of all types with random codes, lengths and distances up to the limits, and all header fields. *)
+IMPORT P := Packed, I := Inflate, T := Twister;
+
+CONST Most = 250000; MaxTokens = 3000;
+
+VAR
+  rnd: T.State;
+  length, distance: ARRAY MaxTokens OF INTEGER;        (* distance 0: length is a literal *)
+
+PROCEDURE Seed*(seed: INTEGER);
+BEGIN T.Seed(rnd, seed)
+END Seed;
+
+PROCEDURE Pick*(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+(* ---- data ---- *)
+
+PROCEDURE Noise(VAR d: P.Buffer; count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO count DO P.PutBytes(d, T.Bits(rnd, 8), 1) END
+END Noise;
+
+(* Noise, text, a repeated piece, runs, or words that come again, up to 200000 bytes. *)
+PROCEDURE Data*(VAR d: P.Buffer);
+CONST Letters = "eeeetttaaooiinnsshrrdlu \n";
+VAR n, kind, i, k, piece, byte: INTEGER; word: ARRAY 301 OF INTEGER; words: ARRAY 4000 OF INTEGER;
+BEGIN
+  P.Clear(d); CASE Pick(4) OF 0: n := Pick(20) | 1: n := Pick(2000) | 2: n := Pick(70000) | 3: n := Pick(200000) END;
+  kind := Pick(6);
+  CASE kind OF
+    0: Noise(d, n)
+  | 1: FOR i := 1 TO n DO P.PutBytes(d, ORD(Letters[Pick(LEN(Letters))]), 1) END
+  | 2: piece := 1 + Pick(40000); IF piece > n THEN piece := n END; Noise(d, piece); FOR i := piece TO n - 1 DO P.PutBytes(d, d.at[i - piece], 1) END
+  | 3: WHILE d.n < n DO byte := Pick(256); k := 1 + Pick(599); WHILE (k > 0) & (d.n < n) DO P.PutBytes(d, byte, 1); DEC(k) END END
+  | 4, 5:
+      word[0] := 0; FOR i := 1 TO 300 DO word[i] := word[i - 1] + 1 + Pick(11) END; FOR i := 0 TO word[300] - 1 DO words[i] := Pick(256) END;
+      WHILE d.n < n DO k := Pick(300); FOR i := word[k] TO word[k + 1] - 1 DO P.PutBytes(d, words[i], 1) END END;
+      IF kind = 5 THEN Noise(d, Pick(3000)) END
+  END
+END Data;
+
+(* ---- streams ---- *)
+
+(* Give the symbols with a length above 0 the lengths of a random complete code, or of the lone code 0. *)
+PROCEDURE Shape(VAR c: P.Code; longest: INTEGER);
+VAR leaf: ARRAY 330 OF INTEGER; leaves, wanted, i, k, x: INTEGER; deep: BOOLEAN;
+BEGIN
+  wanted := 0; FOR i := 0 TO c.count - 1 DO INC(wanted, ORD(c.length[i] > 0)) END; deep := Pick(3) = 0;
+  IF wanted = 1 THEN leaf[0] := 1
+  ELSE
+    leaves := 1; leaf[0] := 0;
+    WHILE leaves < wanted DO
+      IF deep & (leaf[0] < longest) THEN k := 0 ELSE REPEAT k := Pick(leaves) UNTIL leaf[k] < longest END;
+      INC(leaf[k]); leaf[leaves] := leaf[k]; INC(leaves)
+    END;
+    FOR i := wanted - 1 TO 1 BY -1 DO k := Pick(i + 1); x := leaf[i]; leaf[i] := leaf[k]; leaf[k] := x END
+  END;
+  k := 0; FOR i := 0 TO c.count - 1 DO IF c.length[i] > 0 THEN c.length[i] := leaf[k]; INC(k) END END;
+  P.Assign(c)
+END Shape;
+
+(* Literals and copies, which are also carried out. start is where this gzip member begins in the data. *)
+PROCEDURE Tokens(VAR data: P.Buffer; start: INTEGER): INTEGER;
+VAR count, i, k, far, spread, lone: INTEGER;
+BEGIN
+  count := Pick(4); IF count = 1 THEN count := Pick(10) ELSIF count > 1 THEN count := Pick(MaxTokens) END;
+  spread := 1 + Pick(256); lone := Pick(8); i := 0;
+  WHILE (i < count) & (data.n < Most) DO
+    far := data.n - start; IF far > 32768 THEN far := 32768 END;
+    IF (far = 0) OR (Pick(3) = 0) THEN length[i] := Pick(spread); distance[i] := 0; P.PutBytes(data, length[i], 1)
+    ELSE
+      CASE Pick(4) OF 0: length[i] := 3 | 1: length[i] := 258 | 2: length[i] := 3 + Pick(8) | 3: length[i] := 3 + Pick(256) END;
+      IF lone = 0 THEN distance[i] := 1
+      ELSE CASE Pick(4) OF 0: distance[i] := far | 1: distance[i] := 1 | 2, 3: distance[i] := 1 + Pick(far) END
+      END;
+      FOR k := 1 TO length[i] DO P.PutBytes(data, data.at[data.n - distance[i]], 1) END
+    END;
+    INC(i)
+  END
+RETURN i
+END Tokens;
+
+(* The numbers of a length. 258 may also be sent as 227 and 31 more. *)
+PROCEDURE SplitLength(i: INTEGER; VAR symbol, value, count: INTEGER);
+BEGIN I.SplitLength(length[i], symbol, value, count); IF (length[i] = 258) & ODD(i) THEN symbol := 284; value := 31; count := 5 END
+END SplitLength;
+
+(* Send the lengths of both codes, with repeats where they fit, or not. *)
+PROCEDURE PutCodes(VAR b: P.Buffer; literals, distances: P.Code);
+CONST Order = "\u{10}\u{11}\u{12}\0\u{8}\u{7}\u{9}\u{6}\u{a}\u{5}\u{b}\u{4}\u{c}\u{3}\u{d}\u{2}\u{e}\u{1}\u{f}";
+VAR all, symbol, value: ARRAY 330 OF INTEGER; lengths: P.Code; total, i, k, run, items, count: INTEGER;
+BEGIN
+  total := literals.count + distances.count; items := 0; i := 0; lengths.count := 19;
+  FOR k := 0 TO total - 1 DO IF k < literals.count THEN all[k] := literals.length[k] ELSE all[k] := distances.length[k - literals.count] END END;
+  WHILE i < total DO
+    run := 1; WHILE (i + run < total) & (all[i + run] = all[i]) & (run < 138) DO INC(run) END;
+    symbol[items] := all[i]; value[items] := 0; count := 1;
+    IF Pick(8) > 0 THEN
+      IF (all[i] = 0) & (run >= 11) THEN count := 11 + Pick(run - 10); symbol[items] := 18; value[items] := count - 11
+      ELSIF (all[i] = 0) & (run >= 3) THEN count := 3 + Pick(run - 2); symbol[items] := 17; value[items] := count - 3
+      ELSIF (i > 0) & (run >= 3) THEN
+        IF all[i - 1] = all[i] THEN IF run > 6 THEN run := 6 END; count := 3 + Pick(run - 2); symbol[items] := 16; value[items] := count - 3 END
+      END
+    END;
+    lengths.length[symbol[items]] := 1; INC(items); INC(i, count)
+  END;
+  (* This code must be complete, so it has at least two symbols. *)
+  k := 0; FOR i := 0 TO 18 DO INC(k, ORD(lengths.length[i] > 0)) END; IF (k = 1) OR (Pick(4) = 0) THEN lengths.length[0] := 1; lengths.length[15] := 1; lengths.length[1] := 1 END;
+  Shape(lengths, 7);
+  P.Put(b, literals.count - 257, 5); P.Put(b, distances.count - 1, 5);
+  count := 19; WHILE (count > 4) & (lengths.length[ORD(Order[count - 1])] = 0) DO DEC(count) END; IF count < 19 THEN INC(count, Pick(20 - count)) END;
+  P.Put(b, count - 4, 4); FOR i := 0 TO count - 1 DO P.Put(b, lengths.length[ORD(Order[i])], 3) END;
+  FOR i := 0 TO items - 1 DO
+    P.PutSymbol(b, lengths, symbol[i]);
+    IF symbol[i] = 16 THEN P.Put(b, value[i], 2) ELSIF symbol[i] = 17 THEN P.Put(b, value[i], 3) ELSIF symbol[i] = 18 THEN P.Put(b, value[i], 7) END
+  END
+END PutCodes;
+
+PROCEDURE Coded(VAR b, data: P.Buffer; start: INTEGER; fixed: BOOLEAN);
+VAR literals, distances: P.Code; count, i, symbol, value, bits: INTEGER;
+BEGIN
+  count := Tokens(data, start);
+  IF fixed THEN P.Fixed(literals, distances)
+  ELSE
+    literals.count := 286; distances.count := 30; literals.length[256] := 1;
+    FOR i := 0 TO count - 1 DO
+      IF distance[i] = 0 THEN literals.length[length[i]] := 1
+      ELSE
+        SplitLength(i, symbol, value, bits); literals.length[symbol] := 1;
+        I.SplitDistance(distance[i], symbol, value, bits); distances.length[symbol] := 1
+      END
+    END;
+    IF Pick(3) = 0 THEN FOR i := 1 TO 20 DO literals.length[Pick(286)] := 1; distances.length[Pick(30)] := 1 END END;     (* unused codes *)
+    Shape(literals, 15); Shape(distances, 15);
+    IF Pick(4) > 0 THEN
+      WHILE (literals.count > 257) & (literals.length[literals.count - 1] = 0) DO DEC(literals.count) END;
+      WHILE (distances.count > 1) & (distances.length[distances.count - 1] = 0) DO DEC(distances.count) END
+    END;
+    PutCodes(b, literals, distances)
+  END;
+  FOR i := 0 TO count - 1 DO
+    IF distance[i] = 0 THEN P.PutSymbol(b, literals, length[i])
+    ELSE
+      SplitLength(i, symbol, value, bits); P.PutSymbol(b, literals, symbol); P.Put(b, value, bits);
+      I.SplitDistance(distance[i], symbol, value, bits); P.PutSymbol(b, distances, symbol); P.Put(b, value, bits)
+    END
+  END;
+  P.PutSymbol(b, literals, 256)
+END Coded;
+
+PROCEDURE Stored(VAR b, data: P.Buffer);
+VAR count, i, byte: INTEGER;
+BEGIN
+  CASE Pick(4) OF 0: count := 0 | 1: count := Pick(10) | 2: count := Pick(3000) | 3: count := 65535 - Pick(2) END;
+  IF data.n + count > Most THEN count := 0 END;
+  P.PutBytes(b, count, 2); P.PutBytes(b, 65535 - count, 2); FOR i := 1 TO count DO byte := Pick(256); P.PutBytes(b, byte, 1); P.PutBytes(data, byte, 1) END
+END Stored;
+
+PROCEDURE Blocks(VAR b, data: P.Buffer; start: INTEGER);
+VAR count, i, kind: INTEGER;
+BEGIN
+  count := 1 + Pick(5);
+  FOR i := 1 TO count DO
+    kind := Pick(4); IF kind = 3 THEN kind := 2 END; P.Put(b, ORD(i = count), 1); P.Put(b, kind, 2);
+    IF kind = 0 THEN Stored(b, data) ELSE Coded(b, data, start, kind = 1) END
+  END;
+  P.Align(b)
+END Blocks;
+
+PROCEDURE Letters(VAR b: P.Buffer);
+VAR i, count: INTEGER;
+BEGIN count := Pick(40); FOR i := 1 TO count DO P.PutBytes(b, 1 + Pick(255), 1) END; P.PutBytes(b, 0, 1)
+END Letters;
+
+PROCEDURE Member(VAR b, data: P.Buffer);
+VAR from, start, flags, count: INTEGER;
+BEGIN
+  from := b.n; start := data.n; flags := Pick(32); P.PutBytes(b, 88B1FH, 3); P.PutBytes(b, flags, 1); Noise(b, 6);
+  IF 2 IN BITS(flags) THEN count := Pick(300); P.PutBytes(b, count, 2); Noise(b, count) END;
+  IF 3 IN BITS(flags) THEN Letters(b) END; IF 4 IN BITS(flags) THEN Letters(b) END;
+  IF 1 IN BITS(flags) THEN P.PutBytes(b, P.CRC(b, from, b.n) MOD 65536, 2) END;
+  Blocks(b, data, start); P.PutBytes(b, P.CRC(data, start, data.n), 4); P.PutBytes(b, data.n - start, 4)
+END Member;
+
+(* A valid stream of the format, and what is in it. *)
+PROCEDURE Stream*(VAR b, data: P.Buffer; format: INTEGER);
+VAR method, flags, count, i: INTEGER;
+BEGIN
+  P.Clear(b); P.Clear(data);
+  IF format = I.Deflate THEN Blocks(b, data, 0)
+  ELSIF format = I.Zlib THEN
+    method := 16 * Pick(8) + 8; flags := 64 * Pick(4); INC(flags, (31 - (256 * method + flags) MOD 31) MOD 31);
+    P.PutBytes(b, method, 1); P.PutBytes(b, flags, 1); Blocks(b, data, 0); P.PutAdler(b, P.Adler(data, 0, data.n))
+  ELSE count := 1; IF format = I.Members THEN count := 1 + Pick(4) END; FOR i := 1 TO count DO Member(b, data) END
+  END
+END Stream;
+
+(* Change, cut or add bytes, or do nothing. *)
+PROCEDURE Damage*(VAR b: P.Buffer);
+VAR count, i, near: INTEGER;
+BEGIN
+  IF Pick(10) < 3 THEN count := Pick(3000); IF count < b.n THEN b.n := count END END;
+  count := Pick(3); near := b.n; IF near > 400 THEN near := 400 END;
+  IF near > 0 THEN FOR i := 1 TO count DO b.at[Pick(near)] := Pick(256) END END;
+  P.Align(b); IF Pick(10) = 0 THEN P.PutBytes(b, ORD("x"), 1) END
+END Damage;
+END Streams.

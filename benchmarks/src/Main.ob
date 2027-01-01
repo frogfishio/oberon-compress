@@ -1,0 +1,18 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := Compress.Inflate, Process, Text;
+PROCEDURE main(): INTEGER;
+VAR d: D.Decoder; input: ARRAY 7 OF BYTE; output: ARRAY 18 OF BYTE;
+    arg: STRING; n, at, i, rc, used, written: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0);
+  input[0] := 75; input[1] := 76; input[2] := 74; input[3] := 78;
+  input[4] := 68; input[5] := 69; input[6] := 0;
+  FOR i := 1 TO n * 1000 DO
+    ASSERT(D.Open(d, D.Raw, 18) = D.Ok);
+    rc := D.Step(d, input, 0, 7, output, 0, 18, used, written);
+    ASSERT((rc = D.Done) & (used = 7) & (written = 18))
+  END
+RETURN 0 END main;
+END Main.

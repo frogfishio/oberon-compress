@@ -1,0 +1,437 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Compress.Inflate;
+IMPORT A := Hash.Adler32, C := Hash.CRC32;
+CONST Raw* = 0; Zlib* = 1; Gzip* = 2; Ok* = 0; NeedInput* = 1; NeedOutput* = 2; Done* = 3;
+  InvalidRange* = 4; TooLarge* = 5; Corrupt* = 6; Truncated* = 7;
+  CodeCounts = 16; CodeAlphabet = 19; MaxSymbols = 286; LengthSlots = 318; (* LIMITS.md#dynamic-trees *)
+  OptionalLimit = 65536; (* LIMITS.md#gzip-optional-legacy *)
+  HistorySize = 32768; (* LIMITS.md#history-window *)
+TYPE Tree = RECORD
+  counts: ARRAY CodeCounts OF INTEGER;
+  symbols: ARRAY MaxSymbols OF INTEGER
+END;
+(** A decoder owns its bit state and fixed history; do not share it between streams. *)
+Decoder* = RECORD
+  state, status, limit, total, final, length, complement, remaining: INTEGER;
+  format, wrapState, wrapIndex, wrapValue, flags, extraLeft, optionalCount, optionalLimit, optionalStatus, maxDistance: INTEGER;
+  adler: A.State; crc, headerCrc: C.State;
+  bits, nbits, code, codeLen, extra, distance, literal, historyPos, historyUsed: INTEGER;
+  litTree, distTree, codeTree: Tree;
+  lengths: ARRAY LengthSlots OF INTEGER; codeLengths: ARRAY CodeAlphabet OF INTEGER;
+  hlit, hdist, hclen, index, repeatValue, repeatBits, repeatBase: INTEGER;
+  headerState, treeCode, treeFirst, treeIndex, treeDepth: INTEGER;
+  dynamic: BOOLEAN;
+  history: ARRAY HistorySize OF BYTE
+END;
+
+(* Initialize all decoder state only after validating both budgets. *)
+PROCEDURE OpenCore(VAR d: Decoder; format, outputLimit, optionalLimit, optionalStatus: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := Ok;
+  IF ((format # Raw) & (format # Zlib) & (format # Gzip)) OR (outputLimit < 0) OR (optionalLimit < 0) THEN rc := InvalidRange
+  ELSE
+    d.format := format; d.wrapState := 0; d.wrapIndex := 0; d.wrapValue := 0;
+    d.flags := 0; d.extraLeft := 0; d.optionalCount := 0; d.optionalLimit := optionalLimit;
+    d.optionalStatus := optionalStatus; d.maxDistance := HistorySize;
+    A.Reset(d.adler); C.Reset(d.crc); C.Reset(d.headerCrc);
+    d.state := 0; d.status := Ok; d.limit := outputLimit; d.total := 0;
+    d.final := 0; d.length := 0; d.complement := 0; d.remaining := 0;
+    d.bits := 0; d.nbits := 0; d.code := 0; d.codeLen := 0;
+    d.extra := 0; d.distance := 0; d.literal := 0; d.historyPos := 0; d.historyUsed := 0
+  END
+RETURN rc END OpenCore;
+
+(** Initialize a decoder with caller-selected output and gzip optional-byte budgets.
+    Extra-field data and name/comment bytes including terminators count toward
+    optionalLimit; the two XLEN bytes do not. On excess the first offending
+    byte is consumed and TooLarge remains terminal. *)
+PROCEDURE OpenWith*(VAR d: Decoder; format, outputLimit, optionalLimit: INTEGER): INTEGER;
+RETURN OpenCore(d, format, outputLimit, optionalLimit, TooLarge) END OpenWith;
+
+(** Initialize with the legacy gzip optional-byte budget and failure behavior. *)
+PROCEDURE Open*(VAR d: Decoder; format, outputLimit: INTEGER): INTEGER;
+RETURN OpenCore(d, format, outputLimit, OptionalLimit, Corrupt) END Open;
+
+(* No byte is fetched until a requested bit needs it; buffered bits survive pauses. *)
+PROCEDURE Take(VAR d: Decoder; src: ARRAY OF BYTE; start, count: INTEGER;
+  VAR consumed: INTEGER; n: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR power: INTEGER; ok: BOOLEAN;
+BEGIN
+  WHILE (d.nbits < n) & (consumed < count) DO
+    d.bits := d.bits + LSL(src[start + consumed], d.nbits);
+    INC(d.nbits, 8); INC(consumed)
+  END;
+  ok := d.nbits >= n;
+  IF ok THEN
+    power := LSL(1, n); value := d.bits MOD power;
+    d.bits := d.bits DIV power; DEC(d.nbits, n)
+  END
+RETURN ok END Take;
+
+(* Canonical counts and symbols. An incomplete code is permitted only for
+   a one-bit singleton; an empty distance tree is allowed until a match. LIMITS.md#dynamic-trees *)
+PROCEDURE Build(VAR tree: Tree; lengths: ARRAY OF INTEGER; start, count: INTEGER;
+                singleton, empty: BOOLEAN): BOOLEAN;
+VAR offsets: ARRAY CodeCounts OF INTEGER; i, n, left, used, max: INTEGER; ok: BOOLEAN;
+BEGIN
+  FOR i := 0 TO 15 DO tree.counts[i] := 0 END;
+  used := 0; max := 0; ok := TRUE;
+  FOR i := 0 TO count - 1 DO
+    n := lengths[start + i];
+    IF (n < 0) OR (n > 15) THEN ok := FALSE
+    ELSIF n > 0 THEN INC(tree.counts[n]); INC(used); IF n > max THEN max := n END END
+  END;
+  tree.counts[0] := used;
+  left := 1;
+  FOR i := 1 TO 15 DO left := 2 * left - tree.counts[i]; IF left < 0 THEN ok := FALSE END END;
+  IF used = 0 THEN ok := ok & empty
+  ELSIF left # 0 THEN ok := ok & singleton & (used = 1) & (max = 1) END;
+  offsets[1] := 0;
+  FOR i := 2 TO 15 DO offsets[i] := offsets[i-1] + tree.counts[i-1] END;
+  IF ok THEN
+    FOR i := 0 TO count - 1 DO
+      n := lengths[start + i];
+      IF n > 0 THEN tree.symbols[offsets[n]] := i; INC(offsets[n]) END
+    END
+  END
+RETURN ok END Build;
+
+(* Reset partial canonical Huffman symbol state. *)
+PROCEDURE StartSymbol(VAR d: Decoder);
+BEGIN d.treeCode := 0; d.treeFirst := 0; d.treeIndex := 0; d.treeDepth := 1 END StartSymbol;
+
+(* Returns Ok with a symbol, NeedInput with partial code retained, or Corrupt. *)
+PROCEDURE Symbol(VAR d: Decoder; VAR tree: Tree; src: ARRAY OF BYTE;
+                 start, count: INTEGER; VAR consumed, symbol: INTEGER): INTEGER;
+VAR bit, n, rc: INTEGER;
+BEGIN
+  rc := Ok; symbol := -1;
+  IF tree.counts[0] = 0 THEN rc := Corrupt END;
+  WHILE (rc = Ok) & (symbol < 0) DO
+    IF ~Take(d, src, start, count, consumed, 1, bit) THEN rc := NeedInput
+    ELSE
+      d.treeCode := d.treeCode * 2 + bit; n := tree.counts[d.treeDepth];
+      IF (d.treeCode >= d.treeFirst) & (d.treeCode - d.treeFirst < n) THEN
+        symbol := tree.symbols[d.treeIndex + d.treeCode - d.treeFirst]; StartSymbol(d)
+      ELSIF d.treeDepth = CodeCounts - 1 THEN rc := Corrupt
+      ELSE
+        d.treeIndex := d.treeIndex + n; d.treeFirst := 2 * (d.treeFirst + n); INC(d.treeDepth)
+      END
+    END
+  END
+RETURN rc END Symbol;
+
+(* Map the dynamic code-length alphabet order to its symbol. *)
+PROCEDURE CodeOrder(i: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE i OF
+    0: n := 16 | 1: n := 17 | 2: n := 18 | 3: n := 0
+  | 4: n := 8 | 5: n := 7 | 6: n := 9 | 7: n := 6
+  | 8: n := 10 | 9: n := 5 | 10: n := 11 | 11: n := 4
+  | 12: n := 12 | 13: n := 3 | 14: n := 13 | 15: n := 2
+  | 16: n := 14 | 17: n := 1 | 18: n := 15
+  ELSE n := 0 END
+RETURN n END CodeOrder;
+
+(* Reset the dynamic-Huffman header state. LIMITS.md#dynamic-trees *)
+PROCEDURE StartHeader(VAR d: Decoder);
+VAR i: INTEGER;
+BEGIN
+  d.headerState := 0; d.index := 0;
+  FOR i := 0 TO 18 DO d.codeLengths[i] := 0 END;
+  StartSymbol(d)
+END StartHeader;
+
+(* Header parser consumes only supplied bytes; caller invokes until Ok,
+   NeedInput, or Corrupt. It initializes literal and distance trees on Ok. *)
+(* Decode bounded dynamic-Huffman metadata incrementally. LIMITS.md#dynamic-trees *)
+PROCEDURE DynamicHeader(VAR d: Decoder; src: ARRAY OF BYTE; start, count: INTEGER;
+                        VAR consumed: INTEGER): INTEGER;
+VAR rc, b, sym, n, i: INTEGER; ready: BOOLEAN;
+BEGIN
+  rc := Ok; ready := FALSE;
+  WHILE (rc = Ok) & ~ready DO
+    CASE d.headerState OF
+      0: IF Take(d, src, start, count, consumed, 5, b) THEN
+           d.hlit := b + 257; IF d.hlit > 286 THEN rc := Corrupt ELSE d.headerState := 1 END
+         ELSE rc := NeedInput END
+    | 1: IF Take(d, src, start, count, consumed, 5, b) THEN d.hdist := b + 1; d.headerState := 2
+         ELSE rc := NeedInput END
+    | 2: IF Take(d, src, start, count, consumed, 4, b) THEN d.hclen := b + 4; d.index := 0; d.headerState := 3
+         ELSE rc := NeedInput END
+    | 3: IF d.index = d.hclen THEN
+           IF Build(d.codeTree, d.codeLengths, 0, 19, FALSE, FALSE) THEN
+             d.index := 0; StartSymbol(d); d.headerState := 4
+           ELSE rc := Corrupt END
+         ELSIF Take(d, src, start, count, consumed, 3, b) THEN
+           d.codeLengths[CodeOrder(d.index)] := b; INC(d.index)
+         ELSE rc := NeedInput END
+    | 4: IF d.index = d.hlit + d.hdist THEN
+           IF (d.lengths[256] = 0) OR
+              ~Build(d.litTree, d.lengths, 0, d.hlit, TRUE, FALSE) OR
+              ~Build(d.distTree, d.lengths, d.hlit, d.hdist, TRUE, TRUE) THEN rc := Corrupt
+           ELSE StartSymbol(d); ready := TRUE END
+         ELSE
+           rc := Symbol(d, d.codeTree, src, start, count, consumed, sym);
+           IF rc = Ok THEN
+             IF sym <= 15 THEN d.lengths[d.index] := sym; INC(d.index)
+             ELSIF sym = 16 THEN
+               IF d.index = 0 THEN rc := Corrupt
+               ELSE d.repeatValue := d.lengths[d.index-1]; d.repeatBits := 2; d.repeatBase := 3; d.headerState := 5 END
+             ELSIF sym = 17 THEN d.repeatValue := 0; d.repeatBits := 3; d.repeatBase := 3; d.headerState := 5
+             ELSIF sym = 18 THEN d.repeatValue := 0; d.repeatBits := 7; d.repeatBase := 11; d.headerState := 5
+             ELSE rc := Corrupt END
+           END
+         END
+    | 5: IF Take(d, src, start, count, consumed, d.repeatBits, b) THEN
+           n := d.repeatBase + b;
+           IF n > d.hlit + d.hdist - d.index THEN rc := Corrupt
+           ELSE FOR i := 1 TO n DO d.lengths[d.index] := d.repeatValue; INC(d.index) END; d.headerState := 4 END
+         ELSE rc := NeedInput END
+    END
+  END
+RETURN rc END DynamicHeader;
+
+(* Publish one decoded byte and retain it in the sliding history. *)
+PROCEDURE Emit(VAR d: Decoder; VAR dst: ARRAY OF BYTE; offset: INTEGER; VAR written: INTEGER; value: INTEGER);
+BEGIN
+  dst[offset + written] := value; INC(written); INC(d.total);
+  d.history[d.historyPos] := value; d.historyPos := (d.historyPos + 1) MOD HistorySize;
+  IF d.historyUsed < HistorySize THEN INC(d.historyUsed) END
+END Emit;
+
+(* Length codes 257..285; the final code is the exceptional length 258. *)
+PROCEDURE Length(VAR d: Decoder; symbol: INTEGER);
+VAR group, index: INTEGER;
+BEGIN
+  index := symbol - 257;
+  IF index < 8 THEN d.length := index + 3; d.extra := 0
+  ELSIF index = 28 THEN d.length := 258; d.extra := 0
+  ELSE
+    group := (index - 4) DIV 4; d.extra := group;
+    d.length := 3 + LSL(4, group) + (index MOD 4) * LSL(1, group)
+  END
+END Length;
+
+(* Derive the base distance and extra-bit count for a distance symbol. *)
+PROCEDURE Distance(VAR d: Decoder; symbol: INTEGER);
+BEGIN
+  IF symbol < 4 THEN d.distance := symbol + 1; d.extra := 0
+  ELSE
+    d.extra := symbol DIV 2 - 1;
+    d.distance := 1 + LSL(2 + symbol MOD 2, d.extra)
+  END
+END Distance;
+
+(* Decode raw DEFLATE. *)
+(* Advance raw DEFLATE framing and data. LIMITS.md#fixed-codes LIMITS.md#dynamic-trees *)
+PROCEDURE RawStep(VAR d: Decoder; src: ARRAY OF BYTE; start, count: INTEGER;
+  VAR dst: ARRAY OF BYTE; offset, room: INTEGER; VAR consumed, written: INTEGER): INTEGER;
+VAR b, rc, sym, typ, at: INTEGER; have: BOOLEAN;
+BEGIN
+  consumed := 0; written := 0; rc := Ok;
+  IF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src) - start) OR
+     (offset < 0) OR (offset > LEN(dst)) OR (room < 0) OR (room > LEN(dst) - offset) THEN rc := InvalidRange
+  ELSIF d.status # Ok THEN rc := d.status END;
+  WHILE rc = Ok DO
+    IF d.state = 0 THEN
+      IF ~Take(d, src, start, count, consumed, 3, b) THEN rc := NeedInput
+      ELSE
+        d.final := b MOD 2; typ := b DIV 2;
+        IF typ = 0 THEN d.bits := 0; d.nbits := 0; d.state := 1
+        ELSIF typ = 1 THEN d.dynamic := FALSE; d.code := 0; d.codeLen := 0; d.state := 6
+        ELSIF typ = 2 THEN d.dynamic := TRUE; StartHeader(d); d.state := 12
+        ELSE d.status := Corrupt; rc := Corrupt END
+      END
+    ELSIF (d.state >= 1) & (d.state <= 4) THEN
+      IF ~Take(d, src, start, count, consumed, 8, b) THEN rc := NeedInput
+      ELSE
+        CASE d.state OF
+          1: d.length := b; d.state := 2
+        | 2: d.length := d.length + 256 * b; d.state := 3
+        | 3: d.complement := b; d.state := 4
+        | 4: d.complement := d.complement + 256 * b;
+             IF d.length + d.complement # 65535 THEN d.status := Corrupt; rc := Corrupt END;
+             d.remaining := d.length; d.state := 5
+        END
+      END
+    ELSIF d.state = 5 THEN
+      IF d.remaining = 0 THEN
+        IF d.final = 1 THEN d.status := Done; rc := Done ELSE d.state := 0 END
+      ELSIF d.total = d.limit THEN d.status := TooLarge; rc := TooLarge
+      ELSIF written = room THEN rc := NeedOutput
+      ELSIF ~Take(d, src, start, count, consumed, 8, b) THEN rc := NeedInput
+      ELSE Emit(d, dst, offset, written, b); DEC(d.remaining) END
+    ELSIF d.state = 6 THEN
+      sym := -1;
+      IF d.dynamic THEN
+        rc := Symbol(d, d.litTree, src, start, count, consumed, sym)
+      ELSIF ~Take(d, src, start, count, consumed, 1, b) THEN rc := NeedInput
+      ELSE
+        d.code := 2 * d.code + b; INC(d.codeLen);
+        IF (d.codeLen = 7) & (d.code <= 23) THEN sym := d.code + 256
+        ELSIF d.codeLen = 8 THEN
+          IF (d.code >= 48) & (d.code <= 191) THEN sym := d.code - 48
+          ELSIF (d.code >= 192) & (d.code <= 199) THEN sym := d.code + 88 END
+        ELSIF d.codeLen = 9 THEN
+          IF (d.code >= 400) & (d.code <= 511) THEN sym := d.code - 256
+          ELSE rc := Corrupt END
+        END
+      END;
+      IF rc = Corrupt THEN d.status := Corrupt END;
+      IF (rc = Ok) & (sym >= 0) THEN
+        d.code := 0; d.codeLen := 0;
+        IF sym < 256 THEN d.literal := sym; d.state := 11
+        ELSIF sym = 256 THEN
+          IF d.final = 1 THEN d.status := Done; rc := Done ELSE d.state := 0 END
+        ELSIF sym <= 285 THEN Length(d, sym); d.state := 7
+        ELSE d.status := Corrupt; rc := Corrupt END
+      END
+    ELSIF d.state = 7 THEN
+      IF ~Take(d, src, start, count, consumed, d.extra, b) THEN rc := NeedInput
+      ELSE d.length := d.length + b; d.code := 0; d.codeLen := 0; d.state := 8 END
+    ELSIF d.state = 8 THEN
+      sym := -1;
+      IF d.dynamic THEN rc := Symbol(d, d.distTree, src, start, count, consumed, sym)
+      ELSIF ~Take(d, src, start, count, consumed, 1, b) THEN rc := NeedInput
+      ELSE
+        d.code := 2 * d.code + b; INC(d.codeLen);
+        IF d.codeLen = 5 THEN sym := d.code END
+      END;
+      IF rc = Corrupt THEN d.status := Corrupt END;
+      IF (rc = Ok) & (sym >= 0) THEN
+        IF sym >= 30 THEN d.status := Corrupt; rc := Corrupt
+        ELSE Distance(d, sym); d.state := 9 END
+      END
+    ELSIF d.state = 9 THEN
+      IF ~Take(d, src, start, count, consumed, d.extra, b) THEN rc := NeedInput
+      ELSE
+        d.distance := d.distance + b;
+        IF (d.distance > d.historyUsed) OR (d.distance > d.maxDistance) THEN d.status := Corrupt; rc := Corrupt
+        ELSE d.remaining := d.length; d.state := 10 END
+      END
+    ELSIF d.state = 10 THEN
+      IF d.remaining = 0 THEN d.code := 0; d.codeLen := 0; d.state := 6
+      ELSIF d.total = d.limit THEN d.status := TooLarge; rc := TooLarge
+      ELSIF written = room THEN rc := NeedOutput
+      ELSE
+        at := (d.historyPos + HistorySize - d.distance) MOD HistorySize;
+        b := d.history[at]; Emit(d, dst, offset, written, b); DEC(d.remaining)
+      END
+    ELSIF d.state = 11 THEN
+      IF d.total = d.limit THEN d.status := TooLarge; rc := TooLarge
+      ELSIF written = room THEN rc := NeedOutput
+      ELSE Emit(d, dst, offset, written, d.literal); d.state := 6 END
+    ELSE
+      rc := DynamicHeader(d, src, start, count, consumed);
+      IF rc = Corrupt THEN d.status := Corrupt
+      ELSIF rc = Ok THEN d.state := 6 END
+    END
+  END
+RETURN rc END RawStep;
+
+(* Wrapper states: header, payload, trailer. OpenWith chooses the cumulative
+   optional gzip field budget; Open retains the legacy budget. *)
+(** Decode one span and report exact input and output progress. LIMITS.md#wrapper-fields *)
+PROCEDURE Step*(VAR d: Decoder; src: ARRAY OF BYTE; start, count: INTEGER;
+  VAR dst: ARRAY OF BYTE; offset, room: INTEGER; VAR consumed, written: INTEGER): INTEGER;
+VAR rc, used, made, b, expected: INTEGER; ok: BOOLEAN;
+BEGIN
+  consumed := 0; written := 0; rc := Ok;
+  IF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src) - start) OR
+     (offset < 0) OR (offset > LEN(dst)) OR (room < 0) OR (room > LEN(dst) - offset) THEN rc := InvalidRange
+  ELSIF d.status # Ok THEN rc := d.status
+  ELSIF d.format = Raw THEN rc := RawStep(d, src, start, count, dst, offset, room, consumed, written)
+  ELSE
+    WHILE rc = Ok DO
+      IF d.wrapState = 10 THEN
+        rc := RawStep(d, src, start + consumed, count - consumed, dst, offset, room, used, made);
+        INC(consumed, used); INC(written, made);
+        IF d.format = Zlib THEN ok := A.Update(d.adler, dst, offset, made)
+        ELSE ok := C.Update(d.crc, dst, offset, made) END;
+        IF rc = Done THEN d.status := Ok; d.wrapState := 20; d.wrapIndex := 0; d.wrapValue := 0; rc := Ok END
+      ELSIF consumed = count THEN rc := NeedInput
+      ELSE
+        b := src[start + consumed]; INC(consumed);
+        IF d.wrapState < 10 THEN
+          IF d.format = Zlib THEN
+            IF d.wrapIndex = 0 THEN d.wrapValue := b; INC(d.wrapIndex)
+            ELSE
+              IF (d.wrapValue MOD 16 # 8) OR (d.wrapValue DIV 16 > 7) OR
+                 ((d.wrapValue * 256 + b) MOD 31 # 0) OR ((b DIV 32) MOD 2 # 0) THEN rc := Corrupt
+              ELSE d.maxDistance := LSL(1, d.wrapValue DIV 16 + 8); d.wrapState := 10 END
+            END
+          ELSE
+            IF d.wrapState # 6 THEN ok := C.Update(d.headerCrc, src, start + consumed - 1, 1) END;
+            CASE d.wrapState OF
+              0: IF ((d.wrapIndex = 0) & (b # 31)) OR ((d.wrapIndex = 1) & (b # 139)) OR
+                    ((d.wrapIndex = 2) & (b # 8)) OR ((d.wrapIndex = 3) & (b >= 32)) THEN rc := Corrupt END;
+                 IF d.wrapIndex = 3 THEN d.flags := b END;
+                 INC(d.wrapIndex);
+                 IF d.wrapIndex = 10 THEN
+                   IF (d.flags DIV 4) MOD 2 = 1 THEN d.wrapState := 1
+                   ELSIF (d.flags DIV 8) MOD 2 = 1 THEN d.wrapState := 4
+                   ELSIF (d.flags DIV 16) MOD 2 = 1 THEN d.wrapState := 5
+                   ELSIF (d.flags DIV 2) MOD 2 = 1 THEN d.wrapState := 6
+                   ELSE d.wrapState := 10 END; d.wrapIndex := 0 END
+            | 1: (* XLEN low byte or first subsequent field byte *)
+                 d.extraLeft := b; d.wrapState := 2
+            | 2: d.extraLeft := d.extraLeft + 256 * b;
+                 IF d.extraLeft > 0 THEN d.wrapState := 3
+                 ELSIF (d.flags DIV 8) MOD 2 = 1 THEN d.wrapState := 4
+                 ELSIF (d.flags DIV 16) MOD 2 = 1 THEN d.wrapState := 5
+                 ELSIF (d.flags DIV 2) MOD 2 = 1 THEN d.wrapState := 6
+                 ELSE d.wrapState := 10 END
+            | 3: IF d.optionalCount = d.optionalLimit THEN rc := d.optionalStatus
+                 ELSE INC(d.optionalCount) END; DEC(d.extraLeft);
+                 IF d.extraLeft = 0 THEN
+                   IF (d.flags DIV 8) MOD 2 = 1 THEN d.wrapState := 4
+                   ELSIF (d.flags DIV 16) MOD 2 = 1 THEN d.wrapState := 5
+                   ELSIF (d.flags DIV 2) MOD 2 = 1 THEN d.wrapState := 6
+                   ELSE d.wrapState := 10 END END
+            | 4: IF d.optionalCount = d.optionalLimit THEN rc := d.optionalStatus
+                 ELSE INC(d.optionalCount) END; IF b = 0 THEN
+                   IF (d.flags DIV 16) MOD 2 = 1 THEN d.wrapState := 5
+                   ELSIF (d.flags DIV 2) MOD 2 = 1 THEN d.wrapState := 6
+                   ELSE d.wrapState := 10 END END
+            | 5: IF d.optionalCount = d.optionalLimit THEN rc := d.optionalStatus
+                 ELSE INC(d.optionalCount) END; IF b = 0 THEN
+                   IF (d.flags DIV 2) MOD 2 = 1 THEN d.wrapState := 6
+                   ELSE d.wrapState := 10 END END
+            | 6: d.wrapValue := d.wrapValue + b * LSL(1, 8 * d.wrapIndex); INC(d.wrapIndex);
+                 IF d.wrapIndex = 2 THEN
+                   IF d.wrapValue # C.Value(d.headerCrc) MOD 65536 THEN rc := Corrupt ELSE d.wrapState := 10 END
+                 END
+            END;
+
+          END
+        ELSE
+          IF d.format = Zlib THEN d.wrapValue := d.wrapValue * 256 + b
+          ELSE d.wrapValue := d.wrapValue + b * LSL(1, 8 * (d.wrapIndex MOD 4)) END;
+          INC(d.wrapIndex);
+          IF d.wrapIndex = 4 THEN
+            IF d.format = Zlib THEN expected := A.Value(d.adler) ELSE expected := C.Value(d.crc) END;
+            IF (d.format = Zlib) & (d.wrapValue # expected) THEN rc := Corrupt
+            ELSIF (d.format = Gzip) & (d.wrapValue # expected) THEN rc := Corrupt
+            ELSIF d.format = Zlib THEN d.status := Done; rc := Done
+            ELSE d.wrapValue := 0 END
+          ELSIF (d.format = Gzip) & (d.wrapIndex = 8) THEN
+            IF d.wrapValue # d.total MOD 4294967296 THEN rc := Corrupt
+            ELSE d.status := Done; rc := Done END
+          END
+        END;
+        IF (rc = Corrupt) OR (rc = TooLarge) THEN d.status := rc END
+      END
+    END
+  END
+RETURN rc END Step;
+
+(** Mark incomplete input as truncated. *)
+PROCEDURE Finish*(VAR d: Decoder): INTEGER;
+BEGIN
+  IF d.status = Ok THEN d.status := Truncated END
+RETURN d.status END Finish;
+END Compress.Inflate.

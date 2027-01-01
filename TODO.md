@@ -1,6 +1,6 @@
-# Compress · bounded streaming decompression first
+# Compress · bounded DEFLATE and wrappers
 
-Phase 6 · @oberon/compress currently has no source. The catalogue lists stdlib only. Reuse @oberon/hash for CRC-32 and Adler-32 through an explicit dependency for gzip and zlib wrappers, with the catalogue updated before shipping. Keep raw DEFLATE independent of host I/O. External tools are fixture oracles only.
+Phase 6 · Stored, fixed and dynamic raw DEFLATE decoding and zlib/gzip wrappers are implemented. A one-shot encoder chooses stored blocks or fixed-code runs; qualification remains pending. Gzip and zlib checksums use the explicit @oberon/hash dependency. Keep raw DEFLATE independent of host I/O. External tools are fixture oracles only.
 
 ## Proposed first client
 
@@ -17,6 +17,7 @@ BEGIN
 
 ```oberon
 PROCEDURE Open*(VAR d: Decoder; format, outputLimit: INTEGER): INTEGER;
+PROCEDURE OpenWith*(VAR d: Decoder; format, outputLimit, optionalLimit: INTEGER): INTEGER;
 PROCEDURE Step*(VAR d: Decoder; src: ARRAY OF BYTE; start, count: INTEGER;
                 VAR dst: ARRAY OF BYTE; offset, room: INTEGER;
                 VAR consumed, written: INTEGER): INTEGER;
@@ -27,7 +28,12 @@ Decoder owns a fixed 32 KiB history, bit reservoir, bounded code tables and pend
 
 ## Delivery and checks
 
-- [ ] Decode raw stored blocks first. Feed 01 00 00 FF FF hex as empty and 01 03 00 FC FF 61 62 63 as abc. Change FC to FD to fail the length complement check. Split at every byte. A zero output limit permits the empty stream only.
-- [ ] Add fixed and dynamic Huffman blocks with validated canonical tables. Bound code-length repeats, reject invalid history distances and reserved symbols. Support overlapping matches across output pauses. Enforce cumulative decoded bytes before emitting each prefix. Bound empty-block work per turn and check arithmetic before additions.
-- [ ] Add zlib and gzip framing with bounded optional fields. Check Adler, CRC and size modulo 2^32. Treat concatenated gzip members as an explicit caller policy with shared limits. Require Finish to reject a missing trailer. Compare generated fixtures with an independent decoder and test a large expansion with a 1 KiB cap.
-- [ ] Add compression separately. Start with stored blocks and a bounded encoder workspace. Round-trip binary input and multiple independent states before optimizing match search.
+- [x] Decode raw stored blocks first. Feed 01 00 00 FF FF hex as empty and 01 03 00 FC FF 61 62 63 as abc. Change FC to FD to fail the length complement check. Split at every byte. A zero output limit permits the empty stream only.
+- [ ] Validate fixed and dynamic Huffman blocks with independently generated fixtures and canonical table boundary tests. Bound code-length repeats, reject invalid history distances and reserved symbols. Support overlapping matches across output pauses. Enforce cumulative decoded bytes before emitting each prefix. Bound empty-block work per turn and check arithmetic before additions.
+- [ ] Qualify zlib and gzip framing with caller-selected optional-field budgets. Check Adler, CRC and size modulo 2^32. Treat concatenated gzip members as an explicit caller policy with shared limits. Require Finish to reject a missing trailer. Compare generated fixtures with an independent decoder and test a large expansion with a 1 KiB cap.
+- [x] Add bounded one-shot stored and fixed-run encoding with wrapper checksums.
+- [ ] Qualify encoder output against independent decoders and expand match search only with separate performance and correctness evidence.
+
+## Pattern review
+
+The decoder follows reverse communication: each call reports consumed input and produced output, then resumes with fresh spans. The decoder retains bits and history, not caller buffers. `OptionalBudget` checks fragmented progress, exact limits, sticky errors and reset without trusting unused bytes. The encoder follows preflight and commit: `EncodeLargeBoundaries` verifies a too-short output leaves all bytes and the count unchanged before an exact-fit retry. No new handbook entry is proposed.

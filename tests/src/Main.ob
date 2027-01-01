@@ -1,0 +1,464 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := Compress.Inflate, E := Compress.Deflate;
+PROCEDURE Fixed;
+VAR d: D.Decoder; input: ARRAY 8 OF BYTE; out: ARRAY 1 OF BYTE;
+    rc, consumed, written, pos, total, turns, expected: INTEGER;
+BEGIN
+  input[0] := 75; input[1] := 76; input[2] := 74; input[3] := 78;
+  input[4] := 68; input[5] := 69; input[6] := 0; input[7] := 222;
+  ASSERT(D.Open(d, D.Raw, 18) = D.Ok); pos := 0; total := 0; turns := 0; rc := D.NeedInput;
+  WHILE (rc # D.Done) & (turns < 100) DO
+    rc := D.Step(d, input, pos, 1, out, 0, 1, consumed, written);
+    INC(pos, consumed); INC(turns);
+    IF written = 1 THEN
+      expected := 97 + total MOD 3; ASSERT(out[0] = expected); INC(total)
+    END;
+    ASSERT((rc = D.NeedInput) OR (rc = D.NeedOutput) OR (rc = D.Done))
+  END;
+  ASSERT((rc = D.Done) & (pos = 7) & (total = 18));
+  ASSERT(D.Finish(d) = D.Done);
+  ASSERT(D.Open(d, D.Raw, 17) = D.Ok);
+  pos := 0; total := 0; turns := 0; rc := D.NeedInput;
+  WHILE (rc # D.TooLarge) & (turns < 100) DO
+    rc := D.Step(d, input, pos, 1, out, 0, 1, consumed, written);
+    INC(pos, consumed); INC(total, written); INC(turns);
+    ASSERT((rc = D.NeedInput) OR (rc = D.NeedOutput) OR (rc = D.TooLarge))
+  END;
+  ASSERT((rc = D.TooLarge) & (total = 17));
+  ASSERT(D.Open(d, D.Raw, 100) = D.Ok);
+  rc := D.Step(d, input, 0, 1, out, 0, 1, consumed, written);
+  ASSERT((rc = D.NeedInput) & (D.Finish(d) = D.Truncated));
+  input[0] := 3; input[1] := 2;
+  ASSERT(D.Open(d, D.Raw, 100) = D.Ok);
+  rc := D.Step(d, input, 0, 2, out, 0, 1, consumed, written);
+  ASSERT((rc = D.Corrupt) & (written = 0));
+  ASSERT(D.Open(d, D.Raw, 100) = D.Ok);
+  rc := D.Step(d, input, -1, 1, out, 0, 1, consumed, written);
+  ASSERT((rc = D.InvalidRange) & (consumed = 0) & (written = 0));
+  rc := D.Step(d, input, 0, 2, out, 0, 1, consumed, written);
+  ASSERT(rc = D.Corrupt)
+END Fixed;
+
+PROCEDURE MultiBlock;
+VAR d: D.Decoder; input: ARRAY 13 OF BYTE; out: ARRAY 5 OF BYTE; rc, n, w: INTEGER;
+BEGIN
+  input[0] := 0; input[1] := 0; input[2] := 0; input[3] := 255; input[4] := 255;
+  input[5] := 203; input[6] := 72; input[7] := 205; input[8] := 201;
+  input[9] := 201; input[10] := 7; input[11] := 0; input[12] := 99;
+  ASSERT(D.Open(d, D.Raw, 5) = D.Ok);
+  rc := D.Step(d, input, 0, 13, out, 0, 5, n, w);
+  ASSERT((rc = D.Done) & (n = 12) & (w = 5));
+  ASSERT((out[0] = 104) & (out[1] = 101) & (out[2] = 108) & (out[3] = 108) & (out[4] = 111))
+END MultiBlock;
+
+(* Raw zlib fixture for "abcde" repeated 1000 times, with dynamic codes. *)
+PROCEDURE Dynamic;
+VAR d: D.Decoder; input: ARRAY 31 OF BYTE; out: ARRAY 1 OF BYTE;
+    rc, pos, total, n, w, turns: INTEGER;
+BEGIN
+  input[0] := 237;
+  input[1] := 196;
+  input[2] := 57;
+  input[3] := 1;
+  input[4] := 0;
+  input[5] := 0;
+  input[6] := 8;
+  input[7] := 4;
+  input[8] := 160;
+  input[9] := 172;
+  input[10] := 231;
+  input[11] := 211;
+  input[12] := 191;
+  input[13] := 130;
+  input[14] := 41;
+  input[15] := 220;
+  input[16] := 96;
+  input[17] := 32;
+  input[18] := 213;
+  input[19] := 179;
+  input[20] := 145;
+  input[21] := 36;
+  input[22] := 73;
+  input[23] := 146;
+  input[24] := 36;
+  input[25] := 73;
+  input[26] := 146;
+  input[27] := 244;
+  input[28] := 217;
+  input[29] := 1;
+  input[30] := 77; ASSERT(D.Open(d, D.Raw, 5000) = D.Ok);
+  pos := 0; total := 0; turns := 0; rc := D.NeedInput;
+  WHILE (rc # D.Done) & (turns < 10000) DO
+    rc := D.Step(d, input, pos, 1, out, 0, 1, n, w);
+    INC(pos, n); INC(turns);
+    IF w = 1 THEN ASSERT(out[0] = 97 + total MOD 5); INC(total) END;
+    ASSERT((rc = D.Done) OR (rc = D.NeedInput) OR (rc = D.NeedOutput))
+  END;
+  ASSERT((rc = D.Done) & (pos = 30) & (total = 5000));
+  ASSERT(D.Open(d, D.Raw, 1) = D.Ok); input[0] := 253;
+  rc := D.Step(d, input, 0, 1, out, 0, 1, n, w);
+  ASSERT((rc = D.Corrupt) & (n = 1) & (w = 0));
+  input[0] := 245; ASSERT(D.Open(d, D.Raw, 1) = D.Ok);
+  rc := D.Step(d, input, 0, 1, out, 0, 1, n, w);
+  ASSERT((rc = D.Corrupt) & (n = 1) & (w = 0) & (input[0] = 245));
+  input[0] := 237; ASSERT(D.Open(d, D.Raw, 1) = D.Ok);
+  rc := D.Step(d, input, 0, 1, out, 0, 1, n, w);
+  ASSERT((rc = D.NeedInput) & (n = 1) & (w = 0) & (input[0] = 237));
+  (* Canonical code 1 selects repeat-previous before any length exists. *)
+  input[0] := 5; input[1] := 0; input[2] := 2; input[3] := 36;
+  ASSERT(D.Open(d, D.Raw, 1) = D.Ok);
+  rc := D.Step(d, input, 0, 4, out, 0, 1, n, w);
+  ASSERT((rc = D.Corrupt) & (n = 4) & (w = 0))
+END Dynamic;
+
+(* Python zlib and CRC-32 fixtures, including FHCRC and empty FEXTRA. *)
+PROCEDURE Wrappers;
+VAR d: D.Decoder; g: ARRAY 28 OF BYTE; z: ARRAY 12 OF BYTE; full: ARRAY 33 OF BYTE; one: ARRAY 1 OF BYTE; out: ARRAY 3 OF BYTE;
+    rc, n, w, pos, total, i, cut, turns: INTEGER;
+BEGIN
+  g[0] := 31;
+  g[1] := 139;
+  g[2] := 8;
+  g[3] := 6;
+  g[4] := 0;
+  g[5] := 0;
+  g[6] := 0;
+  g[7] := 0;
+  g[8] := 0;
+  g[9] := 255;
+  g[10] := 0;
+  g[11] := 0;
+  g[12] := 170;
+  g[13] := 11;
+  g[14] := 75;
+  g[15] := 76;
+  g[16] := 74;
+  g[17] := 6;
+  g[18] := 0;
+  g[19] := 194;
+  g[20] := 65;
+  g[21] := 36;
+  g[22] := 53;
+  g[23] := 3;
+  g[24] := 0;
+  g[25] := 0;
+  g[26] := 0;
+  g[27] := 123;
+  z[0] := 120;
+  z[1] := 156;
+  z[2] := 75;
+  z[3] := 76;
+  z[4] := 74;
+  z[5] := 6;
+  z[6] := 0;
+  z[7] := 2;
+  z[8] := 77;
+  z[9] := 1;
+  z[10] := 39;
+  z[11] := 123;
+  FOR cut := 1 TO 11 DO
+    ASSERT(D.Open(d, D.Zlib, 3) = D.Ok); pos := 0; total := 0; turns := 0; rc := D.NeedInput;
+    WHILE (rc # D.Done) & (pos < 11) & (turns < 100) DO
+      n := cut; IF n > 11 - pos THEN n := 11 - pos END;
+      rc := D.Step(d, z, pos, n, out, total, 3 - total, n, w);
+      INC(pos, n); INC(total, w); INC(turns);
+      ASSERT((rc = D.NeedInput) OR (rc = D.NeedOutput) OR (rc = D.Done))
+    END;
+    ASSERT((rc = D.Done) & (pos = 11) & (total = 3));
+    ASSERT((out[0] = 97) & (out[1] = 98) & (out[2] = 99));
+    ASSERT(D.Finish(d) = D.Done)
+  END;
+  FOR cut := 1 TO 27 DO
+    ASSERT(D.Open(d, D.Gzip, 3) = D.Ok); pos := 0; total := 0; turns := 0; rc := D.NeedInput;
+    WHILE (rc # D.Done) & (pos < 27) & (turns < 100) DO
+      n := cut; IF n > 27 - pos THEN n := 27 - pos END;
+      rc := D.Step(d, g, pos, n, out, total, 3 - total, n, w);
+      INC(pos, n); INC(total, w); INC(turns);
+      ASSERT((rc = D.NeedInput) OR (rc = D.NeedOutput) OR (rc = D.Done))
+    END;
+    ASSERT((rc = D.Done) & (pos = 27) & (total = 3))
+  END;
+  ASSERT(D.Open(d, D.Gzip, 3) = D.Ok);
+  rc := D.Step(d, g, 0, 28, out, 0, 3, n, w);
+  ASSERT((rc = D.Done) & (n = 27) & (w = 3));
+  FOR i := 19 TO 23 BY 4 DO
+    g[i] := (g[i] + 1) MOD 256; ASSERT(D.Open(d, D.Gzip, 3) = D.Ok);
+    rc := D.Step(d, g, 0, 28, out, 0, 3, n, w);
+    IF i = 19 THEN
+      ASSERT((rc = D.Corrupt) & (i = 19))
+    ELSE
+      ASSERT((rc = D.Corrupt) & (i = 23))
+    END;
+    g[i] := (g[i] + 255) MOD 256
+  END;
+  g[12] := 0; ASSERT(D.Open(d, D.Gzip, 3) = D.Ok);
+  rc := D.Step(d, g, 0, 28, out, 0, 3, n, w); ASSERT((rc = D.Corrupt) & (n = 14));
+  z[1] := 157; ASSERT(D.Open(d, D.Zlib, 3) = D.Ok);
+  rc := D.Step(d, z, 0, 12, out, 0, 3, n, w); ASSERT((rc = D.Corrupt) & (n = 2));
+  z[1] := 156; z[10] := 38; ASSERT(D.Open(d, D.Zlib, 3) = D.Ok);
+  rc := D.Step(d, z, 0, 12, out, 0, 3, n, w); ASSERT((rc = D.Corrupt) & (n = 11));
+  z[10] := 39; ASSERT(D.Open(d, D.Zlib, 3) = D.Ok);
+  rc := D.Step(d, z, 0, 10, out, 0, 3, n, w);
+  ASSERT((rc = D.NeedInput) & (D.Finish(d) = D.Truncated));
+
+  (* A nonempty extra field, name and comment with FHCRC. *)
+  full[0] := 31;
+  full[1] := 139;
+  full[2] := 8;
+  full[3] := 30;
+  full[4] := 0;
+  full[5] := 0;
+  full[6] := 0;
+  full[7] := 0;
+  full[8] := 0;
+  full[9] := 255;
+  full[10] := 2;
+  full[11] := 0;
+  full[12] := 65;
+  full[13] := 66;
+  full[14] := 110;
+  full[15] := 0;
+  full[16] := 99;
+  full[17] := 0;
+  full[18] := 56;
+  full[19] := 145;
+  full[20] := 75;
+  full[21] := 76;
+  full[22] := 74;
+  full[23] := 6;
+  full[24] := 0;
+  full[25] := 194;
+  full[26] := 65;
+  full[27] := 36;
+  full[28] := 53;
+  full[29] := 3;
+  full[30] := 0;
+  full[31] := 0;
+  full[32] := 0;
+  ASSERT(D.Open(d, D.Gzip, 3) = D.Ok); pos := 0; total := 0; turns := 0; rc := D.NeedInput;
+  WHILE (rc # D.Done) & (turns < 100) DO
+    rc := D.Step(d, full, pos, 33 - pos, one, 0, 1, n, w);
+    INC(pos, n); INC(turns);
+    IF w = 1 THEN ASSERT(one[0] = 97 + total); INC(total) END;
+    ASSERT((rc = D.NeedInput) OR (rc = D.NeedOutput) OR (rc = D.Done))
+  END;
+  ASSERT((rc = D.Done) & (pos = 33) & (total = 3));
+  ASSERT(D.Open(d, D.Zlib, 3) = D.Ok);
+  rc := D.Step(d, z, 0, 9, out, 0, 3, n, w);
+  ASSERT((rc = D.NeedInput) & (n = 9) & (w = 3));
+  rc := D.Step(d, z, 9, 3, out, 0, 3, n, w);
+  ASSERT((rc = D.Done) & (n = 2) & (w = 0))
+END Wrappers;
+
+(* Known fixed-code abc fixtures and wrapper checksums. *)
+PROCEDURE EncodeSmall;
+VAR input: ARRAY 3 OF BYTE; wire: ARRAY 64 OF BYTE; expected: ARRAY 23 OF BYTE;
+    output: ARRAY 3 OF BYTE; d: D.Decoder; format, n, w, rc, i, size: INTEGER;
+BEGIN
+  input[0] := 97; input[1] := 98; input[2] := 99;
+  expected[0] := 31; expected[1] := 139; expected[2] := 8; expected[3] := 0;
+  expected[4] := 0; expected[5] := 0; expected[6] := 0; expected[7] := 0;
+  expected[8] := 0; expected[9] := 255; expected[10] := 75; expected[11] := 76;
+  expected[12] := 74; expected[13] := 6; expected[14] := 0; expected[15] := 194;
+  expected[16] := 65; expected[17] := 36; expected[18] := 53; expected[19] := 3;
+  expected[20] := 0; expected[21] := 0; expected[22] := 0;
+  FOR format := E.Raw TO E.Gzip DO
+    FOR i := 0 TO LEN(wire) - 1 DO wire[i] := 165 END;
+    w := 99; ASSERT(E.Encode(format, input, 0, 3, wire, 1, 1, w) = E.NeedOutput);
+    ASSERT((w = 99) & (wire[0] = 165) & (wire[1] = 165));
+    FOR i := 0 TO LEN(wire) - 1 DO ASSERT(wire[i] = 165) END;
+    ASSERT(E.Encode(format, input, -1, 3, wire, 1, 60, w) = E.InvalidRange);
+    ASSERT((w = 99) & (wire[1] = 165));
+    ASSERT(E.Encode(format, input, 0, 3, wire, 1, 60, w) = E.Ok);
+    IF format = E.Raw THEN size := 5 ELSIF format = E.Zlib THEN size := 11 ELSE size := 23 END;
+    ASSERT((w = size) & (wire[0] = 165) & (wire[size + 1] = 165));
+    IF format = E.Raw THEN
+      FOR i := 0 TO 4 DO ASSERT(wire[1 + i] = expected[10 + i]) END
+    ELSIF format = E.Zlib THEN
+      ASSERT((wire[1] = 120) & (wire[2] = 156));
+      FOR i := 0 TO 4 DO ASSERT(wire[3 + i] = expected[10 + i]) END;
+      ASSERT((wire[8] = 2) & (wire[9] = 77) & (wire[10] = 1) & (wire[11] = 39))
+    ELSE FOR i := 0 TO 22 DO ASSERT(wire[1 + i] = expected[i]) END END;
+    ASSERT(D.Open(d, format, 3) = D.Ok);
+    rc := D.Step(d, wire, 1, w, output, 0, 3, n, size);
+    ASSERT((rc = D.Done) & (n = w) & (size = 3));
+    ASSERT((output[0] = 97) & (output[1] = 98) & (output[2] = 99))
+  END;
+  ASSERT(E.Encode(E.Raw, input, 0, 0, wire, 0, LEN(wire), w) = E.Ok);
+  ASSERT((w = 2) & (wire[0] = 3) & (wire[1] = 0));
+  ASSERT(D.Open(d, D.Raw, 0) = D.Ok);
+  rc := D.Step(d, wire, 0, w, output, 0, 3, n, size); ASSERT((rc = D.Done) & (size = 0))
+END EncodeSmall;
+
+(* Repetition selects fixed codes; high literals select two stored blocks. *)
+PROCEDURE EncodeBlocks;
+VAR input: ARRAY 65540 OF BYTE; wire: ARRAY 65552 OF BYTE; output: ARRAY 65540 OF BYTE;
+    d: D.Decoder; i, w, n, made, rc: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(input) - 1 DO input[i] := 65 END;
+  ASSERT(E.Encode(E.Raw, input, 0, LEN(input), wire, 1, 65550, w) = E.Ok);
+  ASSERT((w < 2000) & (wire[1] MOD 8 = 3));
+  ASSERT(D.Open(d, D.Raw, LEN(output)) = D.Ok);
+  rc := D.Step(d, wire, 1, w, output, 0, LEN(output), n, made);
+  ASSERT((rc = D.Done) & (n = w) & (made = LEN(input)));
+  FOR i := 0 TO LEN(input) - 1 DO ASSERT(output[i] = input[i]) END;
+  FOR i := 0 TO LEN(input) - 1 DO input[i] := 144 + i MOD 112 END;
+  wire[0] := 177; wire[65551] := 178;
+  ASSERT(E.Encode(E.Raw, input, 0, LEN(input), wire, 1, 65549, w) = E.NeedOutput);
+  ASSERT((wire[0] = 177) & (wire[65551] = 178));
+  ASSERT((E.Encode(E.Raw, input, 0, LEN(input), wire, 1, 65550, w) = E.Ok) & (wire[0] = 177));
+  ASSERT((w = 65550) & (wire[1] = 0) & (wire[65541] = 1) & (wire[65551] = 178));
+  ASSERT(D.Open(d, D.Raw, LEN(output)) = D.Ok);
+  rc := D.Step(d, wire, 1, w, output, 0, LEN(output), n, made);
+  ASSERT((rc = D.Done) & (n = w) & (made = LEN(input)));
+  FOR i := 0 TO LEN(input) - 1 DO ASSERT(output[i] = input[i]) END
+END EncodeBlocks;
+
+(* Exercise bounded gzip streaming, truncation and explicit member boundaries. *)
+PROCEDURE GzipBoundaries;
+VAR input: ARRAY 65540 OF BYTE; wire: ARRAY 4000 OF BYTE; output: ARRAY 1025 OF BYTE;
+    d: D.Decoder; i, size, rc, n, w, pos, total, turns, room: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(input) - 1 DO input[i] := 0 END;
+  ASSERT(E.Encode(E.Gzip, input, 0, LEN(input), wire, 0, LEN(wire) DIV 2, size) = E.Ok);
+  ASSERT(size < LEN(wire) DIV 2);
+  output[1024] := 199; ASSERT(D.Open(d, D.Gzip, 1024) = D.Ok);
+  rc := D.NeedInput; pos := 0; total := 0; turns := 0;
+  WHILE (rc # D.TooLarge) & (turns < 2000) DO
+    room := 17; IF room > 1025 - total THEN room := 1025 - total END;
+    rc := D.Step(d, wire, pos, size - pos, output, total, room, n, w);
+    INC(pos, n); INC(total, w); INC(turns);
+    ASSERT((rc = D.NeedOutput) OR (rc = D.NeedInput) OR (rc = D.TooLarge))
+  END;
+  ASSERT((rc = D.TooLarge) & (total = 1024) & (output[1024] = 199));
+  ASSERT(D.Finish(d) = D.TooLarge);
+  (* Empty gzip members fit in the buffer and make a second-member sentinel. *)
+  ASSERT(E.Encode(E.Gzip, input, 0, 0, wire, 0, LEN(wire) DIV 2, size) = E.Ok);
+  FOR i := 0 TO size - 1 DO wire[size + i] := wire[i] END;
+  ASSERT(D.Open(d, D.Gzip, 0) = D.Ok);
+  rc := D.Step(d, wire, 0, 2 * size, output, 0, 1, n, w);
+  ASSERT((rc = D.Done) & (n = size) & (w = 0));
+  ASSERT(D.Open(d, D.Gzip, 0) = D.Ok);
+  rc := D.Step(d, wire, size, size - 1, output, 0, 1, n, w);
+  ASSERT((rc = D.NeedInput) & (n = size - 1) & (D.Finish(d) = D.Truncated))
+END GzipBoundaries;
+
+(* Each match length from 3 through 258, plus boundary runs, with binary bytes. *)
+PROCEDURE FixedRunLengths;
+VAR input: ARRAY 261 OF BYTE; wire: ARRAY 600 OF BYTE; output: ARRAY 261 OF BYTE;
+    d: D.Decoder; run, value, i, size, n, w, rc: INTEGER;
+BEGIN
+  FOR value := 0 TO 1 DO
+    FOR run := 3 TO 260 DO
+      FOR i := 0 TO run DO input[i] := value * 255 END;
+      ASSERT(E.Encode(E.Raw, input, 0, run + 1, wire, 0, LEN(wire), size) = E.Ok);
+      ASSERT(wire[0] MOD 8 = 3);
+      ASSERT(D.Open(d, D.Raw, run + 1) = D.Ok);
+      rc := D.Step(d, wire, 0, size, output, 0, run + 1, n, w);
+      ASSERT((rc = D.Done) & (n = size) & (w = run + 1));
+      FOR i := 0 TO run DO ASSERT(output[i] = input[i]) END
+    END
+  END
+END FixedRunLengths;
+
+(* XLEN bytes do not count; extra bytes and both NUL terminators do. *)
+PROCEDURE OptionalBudget;
+VAR wire: ARRAY 65562 OF BYTE; plain: ARRAY 23 OF BYTE; output: ARRAY 1 OF BYTE;
+    d: D.Decoder; i, pos, amount, n, w, rc, turns: INTEGER;
+BEGIN
+  wire[0] := 31; wire[1] := 139; wire[2] := 8; wire[3] := 28; wire[9] := 255;
+  wire[10] := 255; wire[11] := 255;
+  FOR i := 12 TO 65546 DO wire[i] := 88 END;
+  wire[14] := 251; wire[15] := 255; (* extra subfield XX with 65531 data bytes *)
+  wire[65547] := 0; wire[65548] := 0;
+  wire[65549] := 1; wire[65550] := 0; wire[65551] := 0; wire[65552] := 255; wire[65553] := 255;
+  ASSERT(D.OpenWith(d, D.Gzip, 0, 65537) = D.Ok);
+  rc := D.Step(d, wire, 0, 1, output, 0, 1, n, w); ASSERT((rc = D.NeedInput) & (n = 1));
+  ASSERT(D.OpenWith(d, D.Gzip, 0, -1) = D.InvalidRange);
+  ASSERT(D.OpenWith(d, D.Gzip, -1, 1) = D.InvalidRange);
+  ASSERT(D.OpenWith(d, 99, 0, 1) = D.InvalidRange);
+  pos := 1; turns := 0;
+  WHILE (rc = D.NeedInput) & (turns < 1000) DO
+    amount := LEN(wire)-pos; IF amount > 137 THEN amount := 137 END;
+    rc := D.Step(d, wire, pos, amount, output, 0, 1, n, w);
+    INC(pos, n); INC(turns); ASSERT(w = 0)
+  END;
+  ASSERT((rc = D.Done) & (pos = LEN(wire))); ASSERT(D.Finish(d) = D.Done);
+  ASSERT(D.OpenWith(d, D.Gzip, 0, 65536) = D.Ok);
+  rc := D.Step(d, wire, 0, LEN(wire), output, 0, 1, n, w);
+  ASSERT((rc = D.TooLarge) & (n = 65549) & (w = 0));
+  ASSERT(D.Step(d, wire, n, 0, output, 0, 1, amount, w) = D.TooLarge);
+  ASSERT((amount = 0) & (D.Finish(d) = D.TooLarge));
+  ASSERT(D.Open(d, D.Gzip, 0) = D.Ok);
+  rc := D.Step(d, wire, 0, LEN(wire), output, 0, 1, n, w);
+  ASSERT((rc = D.Corrupt) & (n = 65549)); ASSERT(D.Finish(d) = D.Corrupt);
+  ASSERT(D.OpenWith(d, D.Gzip, 0, 0) = D.Ok);
+  rc := D.Step(d, wire, 0, LEN(wire), output, 0, 1, n, w);
+  ASSERT((rc = D.TooLarge) & (n = 13) & (w = 0));
+  plain[0] := 31; plain[1] := 139; plain[2] := 8; plain[9] := 255;
+  plain[10] := 1; plain[13] := 255; plain[14] := 255;
+  ASSERT(D.OpenWith(d, D.Gzip, 0, 0) = D.Ok);
+  rc := D.Step(d, plain, 0, LEN(plain), output, 0, 1, n, w);
+  ASSERT((rc = D.Done) & (n = LEN(plain)) & (w = 0));
+  wire[65554] := 1; ASSERT(D.OpenWith(d, D.Gzip, 0, 65537) = D.Ok);
+  rc := D.Step(d, wire, 0, LEN(wire), output, 0, 1, n, w);
+  ASSERT((rc = D.Corrupt) & (n = 65558) & (w = 0))
+END OptionalBudget;
+
+(* Incompressible data exercises exact stored block boundaries and atomic refusal. *)
+PROCEDURE EncodeLargeBoundaries;
+VAR input: ARRAY 131071 OF BYTE; wire: ARRAY 131088 OF BYTE; output: ARRAY 131071 OF BYTE;
+    d: D.Decoder; i, k, count, needed, written, rc, consumed, made: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(input)-1 DO input[i] := 144 + i MOD 112 END;
+  FOR k := 0 TO 3 DO
+    CASE k OF 0: count := 65535 | 1: count := 65536 | 2: count := 131070 | 3: count := 131071 END;
+    needed := count + 5; IF count > 65535 THEN INC(needed, 5) END; IF count > 131070 THEN INC(needed, 5) END;
+    FOR i := 0 TO LEN(wire)-1 DO wire[i] := 165 END; written := 77;
+    ASSERT(E.Encode(E.Raw, input, 0, count, wire, 1, needed-1, written) = E.NeedOutput);
+    ASSERT(written = 77); FOR i := 0 TO LEN(wire)-1 DO ASSERT(wire[i] = 165) END;
+    ASSERT(E.Encode(E.Raw, input, 0, count, wire, 1, needed, written) = E.Ok);
+    ASSERT((written = needed) & (wire[0] = 165) & (wire[needed+1] = 165));
+    ASSERT(D.Open(d, D.Raw, count) = D.Ok);
+    rc := D.Step(d, wire, 1, written, output, 0, count, consumed, made);
+    ASSERT((rc = D.Done) & (consumed = written) & (made = count));
+    FOR i := 0 TO count-1 DO ASSERT(output[i] = input[i]) END
+  END
+END EncodeLargeBoundaries;
+
+PROCEDURE main(): INTEGER;
+VAR d: D.Decoder; a: ARRAY 8 OF BYTE; out: ARRAY 3 OF BYTE; rc, n, w, i: INTEGER;
+BEGIN
+  a[0] := 1; a[1] := 3; a[2] := 0; a[3] := 252; a[4] := 255;
+  a[5] := 97; a[6] := 98; a[7] := 99;
+  ASSERT(D.Open(d, D.Raw, 3) = D.Ok);
+  FOR i := 0 TO 4 DO
+    rc := D.Step(d, a, i, 1, out, 0, 1, n, w);
+    ASSERT((rc = D.NeedInput) & (n = 1) & (w = 0))
+  END;
+  FOR i := 5 TO 6 DO
+    rc := D.Step(d, a, i, 1, out, i - 5, 1, n, w);
+    ASSERT((rc = D.NeedOutput) & (n = 1) & (w = 1))
+  END;
+  rc := D.Step(d, a, 7, 1, out, 2, 1, n, w);
+  ASSERT((rc = D.Done) & (n = 1) & (w = 1) & (out[2] = 99));
+  ASSERT(D.Finish(d) = D.Done);
+  ASSERT(D.Open(d, D.Raw, 2) = D.Ok);
+  rc := D.Step(d, a, 0, 8, out, 0, 3, n, w);
+  ASSERT((rc = D.TooLarge) & (n = 7) & (w = 2));
+  ASSERT(D.Finish(d) = D.TooLarge);
+  ASSERT(D.Open(d, D.Raw, 3) = D.Ok); a[3] := 253;
+  rc := D.Step(d, a, 0, 8, out, 0, 3, n, w);
+  ASSERT((rc = D.Corrupt) & (n = 5) & (w = 0));
+  ASSERT(D.Open(d, D.Raw, 3) = D.Ok);
+  rc := D.Step(d, a, 0, 1, out, 0, 3, n, w);
+  ASSERT((rc = D.NeedInput) & (D.Finish(d) = D.Truncated));
+  ASSERT(D.Open(d, D.Raw, 0) = D.Ok);
+  a[1] := 0; a[3] := 255;
+  rc := D.Step(d, a, 0, 8, out, 0, 3, n, w);
+  ASSERT((rc = D.Done) & (n = 5) & (w = 0));
+  Fixed; MultiBlock; Dynamic; Wrappers; EncodeSmall; EncodeBlocks; EncodeLargeBoundaries; GzipBoundaries; OptionalBudget; FixedRunLengths
+RETURN 0 END main;
+END Main.

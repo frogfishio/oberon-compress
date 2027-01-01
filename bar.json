@@ -1,0 +1,287 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "STORED",
+      "statement": "Stored, fixed and dynamic Huffman raw DEFLATE decode incrementally with exact progress.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "complement",
+        "distance",
+        "dynamic-hlit"
+      ]
+    },
+    {
+      "id": "LIMIT",
+      "statement": "Output limits stop the decoder before excess bytes are emitted.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "limit"
+      ]
+    },
+    {
+      "id": "ZLIB",
+      "statement": "Zlib decoding validates its header and Adler-32 trailer.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "zlib-header",
+        "zlib-checksum"
+      ]
+    },
+    {
+      "id": "GZIP",
+      "statement": "Gzip decoding validates header CRC, data CRC and size, and handles optional fields.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "gzip-header-crc",
+        "gzip-checksum",
+        "gzip-size"
+      ]
+    },
+    {
+      "id": "ENCODE",
+      "statement": "Encode raw, zlib and gzip streams using stored or fixed blocks, with checked sizing, atomic refusal and round-trip fidelity.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "encode-stored",
+        "encode-fixed",
+        "encode-adler",
+        "encode-crc",
+        "stored-exact-fit"
+      ]
+    },
+    {
+      "id": "GZIP-OPTION-BUDGET",
+      "statement": "Caller-selected cumulative gzip optional-header limits accept exact fits, report the offending byte on excess, and remain terminal until reset.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "optional-exact",
+        "optional-sticky"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "complement",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF d.length + d.complement # 65535 THEN d.status := Corrupt; rc := Corrupt END;",
+      "new": "IF d.length + d.complement # 65534 THEN d.status := Corrupt; rc := Corrupt END;",
+      "caught": {
+        "at": "ASSERT((rc = D.NeedInput) & (n = 1) & (w = 0))"
+      }
+    },
+    {
+      "id": "limit",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "ELSIF d.total = d.limit THEN d.status := TooLarge; rc := TooLarge\n      ELSIF written = room THEN rc := NeedOutput\n      ELSIF ~Take",
+      "new": "ELSIF d.total > d.limit THEN d.status := TooLarge; rc := TooLarge\n      ELSIF written = room THEN rc := NeedOutput\n      ELSIF ~Take",
+      "caught": {
+        "at": "ASSERT((rc = D.TooLarge) & (n = 7) & (w = 2))"
+      }
+    },
+    {
+      "id": "distance",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF (d.distance > d.historyUsed) OR (d.distance > d.maxDistance) THEN d.status := Corrupt; rc := Corrupt",
+      "new": "IF FALSE THEN d.status := Corrupt; rc := Corrupt",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (written = 0))"
+      }
+    },
+    {
+      "id": "dynamic-hlit",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF d.hlit > 286 THEN rc := Corrupt",
+      "new": "IF d.hlit > 287 THEN rc := Corrupt",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (n = 1) & (w = 0) & (input[0] = 245));"
+      }
+    },
+    {
+      "id": "zlib-header",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "((d.wrapValue * 256 + b) MOD 31 # 0)",
+      "new": "FALSE",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (n = 2));"
+      }
+    },
+    {
+      "id": "gzip-header-crc",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF d.wrapValue # C.Value(d.headerCrc) MOD 65536 THEN rc := Corrupt ELSE d.wrapState := 10 END",
+      "new": "IF FALSE THEN rc := Corrupt ELSE d.wrapState := 10 END",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (n = 14));"
+      }
+    },
+    {
+      "id": "zlib-checksum",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF (d.format = Zlib) & (d.wrapValue # expected) THEN rc := Corrupt",
+      "new": "IF FALSE THEN rc := Corrupt",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (n = 11));"
+      }
+    },
+    {
+      "id": "gzip-checksum",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "ELSIF (d.format = Gzip) & (d.wrapValue # expected) THEN rc := Corrupt",
+      "new": "ELSIF FALSE THEN rc := Corrupt",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (i = 19))"
+      }
+    },
+    {
+      "id": "gzip-size",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF d.wrapValue # d.total MOD 4294967296 THEN rc := Corrupt",
+      "new": "IF FALSE THEN rc := Corrupt",
+      "caught": {
+        "at": "ASSERT((rc = D.Corrupt) & (i = 23))"
+      }
+    },
+    {
+      "id": "encode-stored",
+      "file": "src/Compress/Deflate.ob",
+      "client": "self",
+      "old": "IF last THEN dst[p] := 1 ELSE dst[p] := 0 END",
+      "new": "IF last THEN dst[p] := 0 ELSE dst[p] := 0 END",
+      "caught": {
+        "at": "(w = 65550) & (wire[1] = 0)"
+      }
+    },
+    {
+      "id": "encode-fixed",
+      "file": "src/Compress/Deflate.ob",
+      "client": "self",
+      "old": "Bits(w, dst, 3, 3); i := 0;",
+      "new": "Bits(w, dst, 1, 3); i := 0;",
+      "caught": {
+        "at": "wire[1 + i] = expected[10 + i]"
+      }
+    },
+    {
+      "id": "encode-adler",
+      "file": "src/Compress/Deflate.ob",
+      "client": "self",
+      "old": "dst[p + 3] := checksum MOD 256; INC(p, 4)",
+      "new": "dst[p + 3] := 0; INC(p, 4)",
+      "caught": {
+        "at": "(wire[8] = 2) & (wire[9] = 77)"
+      }
+    },
+    {
+      "id": "encode-crc",
+      "file": "src/Compress/Deflate.ob",
+      "client": "self",
+      "old": "dst[p + i] := checksum MOD 256; checksum := checksum DIV 256",
+      "new": "dst[p + i] := 0; checksum := checksum DIV 256",
+      "caught": {
+        "at": "wire[1 + i] = expected[i]"
+      }
+    },
+    {
+      "id": "optional-exact",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "| 5: IF d.optionalCount = d.optionalLimit THEN rc := d.optionalStatus",
+      "new": "| 5: IF d.optionalCount > d.optionalLimit THEN rc := d.optionalStatus",
+      "caught": {
+        "at": "ASSERT((rc = D.TooLarge) & (n = 65549) & (w = 0));"
+      }
+    },
+    {
+      "id": "optional-sticky",
+      "file": "src/Compress/Inflate.ob",
+      "client": "self",
+      "old": "IF (rc = Corrupt) OR (rc = TooLarge) THEN d.status := rc END",
+      "new": "IF rc = Corrupt THEN d.status := rc END",
+      "caught": {
+        "at": "ASSERT(D.Step(d, wire, n, 0, output, 0, 1, amount, w) = D.TooLarge);"
+      }
+    },
+    {
+      "id": "stored-exact-fit",
+      "file": "src/Compress/Deflate.ob",
+      "client": "self",
+      "old": "IF blocks <= (available - count) DIV 5 THEN",
+      "new": "IF blocks < (available - count) DIV 5 THEN",
+      "caught": {
+        "at": "ASSERT((E.Encode(E.Raw, input, 0, LEN(input), wire, 1, 65550, w) = E.Ok) & (wire[0] = 177));"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [],
+  "unnoticed": [],
+  "performance": [
+    {
+      "id": "fixed",
+      "statement": "Provisional target: decode at least 1000 batches of 1000 small fixed streams per second in bounded memory.",
+      "package": "benchmarks",
+      "unit": "batches",
+      "small": 1000,
+      "large": 4000,
+      "at_least": 1000,
+      "memory_kb": 8192
+    }
+  ],
+  "jobs": [
+    {
+      "id": "stored",
+      "ask": "Decode the raw DEFLATE bytes 01 03 00 fc ff 61 62 63 and print the decoded text.",
+      "input": "01 03 00 fc ff 61 62 63",
+      "expect": "abc"
+    },
+    {
+      "id": "fixed",
+      "ask": "Decode the raw fixed-Huffman bytes 4b 4c 4a 4e 44 45 00, providing at most one input and one output byte per call; print the decoded text.",
+      "input": "4b 4c 4a 4e 44 45 00",
+      "expect": "abcabcabcabcabcabc"
+    },
+    {
+      "id": "damaged",
+      "ask": "Decode the raw bytes 03 02 and print corrupt if the decoder rejects the invalid distance.",
+      "input": "03 02",
+      "expect": "corrupt"
+    }
+  ]
+}

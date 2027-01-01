@@ -1,0 +1,178 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Bounded, one-shot raw DEFLATE, zlib and gzip encoding. *)
+MODULE Compress.Deflate;
+IMPORT A := Hash.Adler32, C := Hash.CRC32;
+CONST Raw* = 0; Zlib* = 1; Gzip* = 2;
+  Ok* = 0; NeedOutput* = 2; InvalidRange* = 4; TooLarge* = 5; (* retained for compatibility *)
+  BlockLimit = 65535; (* LIMITS.md#stored-block *)
+TYPE Writer = RECORD pos, bits, nbits, limit: INTEGER; writing, full: BOOLEAN END;
+
+(* Emit low-order bits first, without touching dst in the sizing pass. LIMITS.md#bit-packing *)
+PROCEDURE Bits(VAR w: Writer; VAR dst: ARRAY OF BYTE; value, count: INTEGER);
+VAR byte: INTEGER;
+BEGIN
+  w.bits := w.bits + LSL(value, w.nbits); INC(w.nbits, count);
+  WHILE (w.nbits >= 8) & ~w.full DO
+    IF w.pos = w.limit THEN w.full := TRUE
+    ELSE
+      byte := w.bits MOD 256;
+      IF w.writing THEN dst[w.pos] := byte END;
+      INC(w.pos); w.bits := w.bits DIV 256; DEC(w.nbits, 8)
+    END
+  END
+END Bits;
+
+(* Finish a partial output byte after the final fixed code. *)
+PROCEDURE Flush(VAR w: Writer; VAR dst: ARRAY OF BYTE);
+BEGIN
+  IF (w.nbits > 0) & ~w.full THEN
+    IF w.pos = w.limit THEN w.full := TRUE
+    ELSE
+      IF w.writing THEN dst[w.pos] := w.bits END;
+      INC(w.pos); w.bits := 0; w.nbits := 0
+    END
+  END
+END Flush;
+
+(* Reverse a canonical Huffman code for low-bit-first packing. *)
+PROCEDURE Reverse(code, width: INTEGER): INTEGER;
+VAR r, i: INTEGER;
+BEGIN r := 0; FOR i := 1 TO width DO r := r * 2 + code MOD 2; code := code DIV 2 END
+RETURN r END Reverse;
+
+(* Emit a fixed literal or length symbol. *)
+PROCEDURE Symbol(VAR w: Writer; VAR dst: ARRAY OF BYTE; symbol: INTEGER);
+VAR code, width: INTEGER;
+BEGIN
+  IF symbol <= 143 THEN code := 48 + symbol; width := 8
+  ELSIF symbol <= 255 THEN code := 400 + symbol - 144; width := 9
+  ELSIF symbol <= 279 THEN code := symbol - 256; width := 7
+  ELSE code := 192 + symbol - 280; width := 8 END;
+  Bits(w, dst, Reverse(code, width), width)
+END Symbol;
+
+(* Select the RFC 1951 length code for a match. LIMITS.md#match-lengths *)
+PROCEDURE Match(VAR w: Writer; VAR dst: ARRAY OF BYTE; length: INTEGER);
+VAR symbol, base, extra: INTEGER;
+BEGIN
+  IF length <= 3 THEN symbol := 257; base := 3; extra := 0
+  ELSIF length <= 4 THEN symbol := 258; base := 4; extra := 0
+  ELSIF length <= 5 THEN symbol := 259; base := 5; extra := 0
+  ELSIF length <= 6 THEN symbol := 260; base := 6; extra := 0
+  ELSIF length <= 7 THEN symbol := 261; base := 7; extra := 0
+  ELSIF length <= 8 THEN symbol := 262; base := 8; extra := 0
+  ELSIF length <= 9 THEN symbol := 263; base := 9; extra := 0
+  ELSIF length <= 10 THEN symbol := 264; base := 10; extra := 0
+  ELSIF length <= 12 THEN symbol := 265; base := 11; extra := 1
+  ELSIF length <= 14 THEN symbol := 266; base := 13; extra := 1
+  ELSIF length <= 16 THEN symbol := 267; base := 15; extra := 1
+  ELSIF length <= 18 THEN symbol := 268; base := 17; extra := 1
+  ELSIF length <= 22 THEN symbol := 269; base := 19; extra := 2
+  ELSIF length <= 26 THEN symbol := 270; base := 23; extra := 2
+  ELSIF length <= 30 THEN symbol := 271; base := 27; extra := 2
+  ELSIF length <= 34 THEN symbol := 272; base := 31; extra := 2
+  ELSIF length <= 42 THEN symbol := 273; base := 35; extra := 3
+  ELSIF length <= 50 THEN symbol := 274; base := 43; extra := 3
+  ELSIF length <= 58 THEN symbol := 275; base := 51; extra := 3
+  ELSIF length <= 66 THEN symbol := 276; base := 59; extra := 3
+  ELSIF length <= 82 THEN symbol := 277; base := 67; extra := 4
+  ELSIF length <= 98 THEN symbol := 278; base := 83; extra := 4
+  ELSIF length <= 114 THEN symbol := 279; base := 99; extra := 4
+  ELSIF length <= 130 THEN symbol := 280; base := 115; extra := 4
+  ELSIF length <= 162 THEN symbol := 281; base := 131; extra := 5
+  ELSIF length <= 194 THEN symbol := 282; base := 163; extra := 5
+  ELSIF length <= 226 THEN symbol := 283; base := 195; extra := 5
+  ELSIF length <= 257 THEN symbol := 284; base := 227; extra := 5
+  ELSIF length <= 258 THEN symbol := 285; base := 258; extra := 0
+  END;
+  Symbol(w, dst, symbol); Bits(w, dst, length - base, extra);
+  Bits(w, dst, 0, 5) (* fixed distance symbol 0: one byte back *)
+END Match;
+
+(* One fixed block, with literal bytes and distance-one repetitions. LIMITS.md#match-lengths *)
+PROCEDURE Fixed(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER; VAR dst: ARRAY OF BYTE);
+VAR i, run: INTEGER;
+BEGIN
+  Bits(w, dst, 3, 3); i := 0;
+  WHILE (i < count) & ~w.full DO
+    run := 0;
+    IF (i > 0) & (src[start + i] = src[start + i - 1]) THEN
+      WHILE (run < 258) & (run < count - i) & (src[start + i + run] = src[start + i - 1]) DO INC(run) END
+    END;
+    IF run >= 3 THEN Match(w, dst, run); INC(i, run)
+    ELSE Symbol(w, dst, src[start + i]); INC(i) END
+  END;
+  IF ~w.full THEN Symbol(w, dst, 256); Flush(w, dst) END
+END Fixed;
+
+(** Input and output ranges must be disjoint. Count and all output bytes are
+   unchanged on refusal. The sizing pass chooses fixed codes only if smaller
+   than stored blocks. No heap storage is used. LIMITS.md#stored-block LIMITS.md#wrapper-fields *)
+PROCEDURE Encode*(format: INTEGER; src: ARRAY OF BYTE; start, count: INTEGER;
+                  VAR dst: ARRAY OF BYTE; offset, capacity: INTEGER; VAR written: INTEGER): INTEGER;
+VAR w: Writer; rc, fixedSize, storedSize, blocks, overhead, available, p, n, i, checksum: INTEGER;
+    adler: A.State; crc: C.State; ok, fixed, fixedFits, storedFits, last: BOOLEAN;
+BEGIN
+  rc := Ok;
+  IF ((format # Raw) & (format # Zlib) & (format # Gzip)) OR (start < 0) OR (count < 0) OR
+     (start > LEN(src)) OR (count > LEN(src) - start) OR (offset < 0) OR (capacity < 0) OR
+     (offset > LEN(dst)) OR (capacity > LEN(dst) - offset) THEN rc := InvalidRange
+  ELSE
+    overhead := 0; IF format = Zlib THEN overhead := 6 ELSIF format = Gzip THEN overhead := 18 END;
+    IF capacity < overhead THEN rc := NeedOutput
+    ELSE
+      available := capacity - overhead;
+      w.pos := 0; w.bits := 0; w.nbits := 0; w.limit := available; w.writing := FALSE; w.full := FALSE;
+      Fixed(w, src, start, count, dst); fixedSize := w.pos; fixedFits := ~w.full;
+      blocks := count DIV BlockLimit;
+      IF count MOD BlockLimit # 0 THEN INC(blocks) END;
+      IF blocks = 0 THEN blocks := 1 END;
+      storedFits := FALSE; storedSize := 0;
+      IF count <= available THEN
+        IF blocks <= (available - count) DIV 5 THEN
+          storedFits := TRUE; storedSize := count + blocks * 5
+        END
+      END;
+      IF ~fixedFits & ~storedFits THEN rc := NeedOutput
+      ELSE
+        fixed := fixedFits & (~storedFits OR (fixedSize < storedSize));
+        checksum := 0;
+        IF format = Zlib THEN A.Reset(adler); ok := A.Update(adler, src, start, count); checksum := A.Value(adler)
+        ELSIF format = Gzip THEN C.Reset(crc); ok := C.Update(crc, src, start, count); checksum := C.Value(crc)
+        ELSE ok := TRUE END;
+        IF ~ok THEN rc := InvalidRange
+        ELSE
+          p := offset;
+          IF format = Zlib THEN dst[p] := 120; dst[p + 1] := 156; INC(p, 2)
+          ELSIF format = Gzip THEN
+            dst[p] := 31; dst[p + 1] := 139; dst[p + 2] := 8; dst[p + 3] := 0;
+            FOR i := 4 TO 8 DO dst[p + i] := 0 END; dst[p + 9] := 255; INC(p, 10)
+          END;
+          IF fixed THEN
+            w.pos := p; w.bits := 0; w.nbits := 0; w.limit := offset + capacity; w.writing := TRUE; w.full := FALSE;
+            Fixed(w, src, start, count, dst); p := w.pos
+          ELSE
+            i := 0;
+            REPEAT
+              n := count - i; IF n > BlockLimit THEN n := BlockLimit END; last := i + n = count;
+              IF last THEN dst[p] := 1 ELSE dst[p] := 0 END;
+              dst[p + 1] := n MOD 256; dst[p + 2] := n DIV 256;
+              dst[p + 3] := 255 - n MOD 256; dst[p + 4] := 255 - n DIV 256; INC(p, 5);
+              WHILE n > 0 DO dst[p] := src[start + i]; INC(p); INC(i); DEC(n) END
+            UNTIL last
+          END;
+          IF format = Zlib THEN
+            dst[p] := (checksum DIV 16777216) MOD 256; dst[p + 1] := (checksum DIV 65536) MOD 256;
+            dst[p + 2] := (checksum DIV 256) MOD 256; dst[p + 3] := checksum MOD 256; INC(p, 4)
+          ELSIF format = Gzip THEN
+            FOR i := 0 TO 3 DO dst[p + i] := checksum MOD 256; checksum := checksum DIV 256 END;
+            n := count MOD 4294967296; FOR i := 0 TO 3 DO dst[p + 4 + i] := n MOD 256; n := n DIV 256 END; INC(p, 8)
+          END;
+          written := p - offset
+        END
+      END
+    END
+  END
+RETURN rc END Encode;
+END Compress.Deflate.

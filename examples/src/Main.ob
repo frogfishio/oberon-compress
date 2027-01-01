@@ -1,0 +1,18 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := Compress.Inflate, IO, C := IO.Console, Bytes;
+PROCEDURE main(): INTEGER;
+VAR decoder: D.Decoder; input: ARRAY 8 OF BYTE; output: ARRAY 4 OF BYTE;
+    part: Bytes.Range; rc, used, written, sent: INTEGER;
+BEGIN
+  input[0] := 1; input[1] := 3; input[2] := 0; input[3] := 252;
+  input[4] := 255; input[5] := 97; input[6] := 98; input[7] := 99;
+  ASSERT(D.OpenWith(decoder, D.Raw, 3, 0) = D.Ok);
+  rc := D.Step(decoder, input, 0, 8, output, 0, 3, used, written);
+  ASSERT((rc = D.Done) & (used = 8) & (written = 3));
+  ASSERT((output[0] = 97) & (output[1] = 98) & (output[2] = 99));
+  output[written] := 10; part.start := 0; part.count := written + 1;
+  ASSERT(C.WriteAllRange(C.Stdout, output, part, sent) = IO.Ok); ASSERT(sent = part.count)
+RETURN 0 END main;
+END Main.
